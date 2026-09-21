@@ -89,7 +89,7 @@
     <!-- 在 <model> 标签内，与其他 <include> 或 <joint> 标签并列 -->
     <include>
       <uri>model://mid360</uri>
-      <pose>0 0 0.05 0 0.4363 0</pose>
+      <pose>0 0 0.05 0 0 0</pose>
     </include>
     <joint name="lidar_joint" type="fixed">
       <child>mid360::livox_base</child>
