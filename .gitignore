@@ -1,0 +1,4 @@
+# indooruav_simulate 仓库忽略规则
+__pycache__/
+.vscode/
+# 注意：models/ 下的 .so 仿真插件是故意提交的，不可忽略
