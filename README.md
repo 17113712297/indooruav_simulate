@@ -1,52 +1,91 @@
 # indooruav_simulate
 
-基于 PX4 + Gazebo + FAST-LIO 的室内无人机仿真功能包，支持 Livox Mid-360 激光雷达的仿真与定位。
+`indooruav_simulate` 是 IndoorUavInspection2 的地铁巡检仿真功能包。它在 Gazebo Classic 中启动搭载模拟 Livox MID360 的 Solo 无人机，通过 PX4 SITL 和 MAVROS 接入飞控，并用 WSLg 操控页串联建图、定位、录制和飞行。定位、航点跟踪和巡检状态机由工作空间里的对应 ROS 包提供。
 
----
+## 功能与组成
+
+| 功能 | 作用 |
+|---|---|
+| 仿真环境 | [msg_MID360.launch](launch/msg_MID360.launch) 启动 Gazebo 和 PX4 SITL。操控页加载 [地铁场景](worlds/metro_inspection_simple.world)，使用 `models/solo` 和 `models/mid360` 模型。 |
+| 飞控与传感器桥接 | [px4.launch](launch/px4.launch) 启动 MAVROS，操控页将速度指令坐标系设为 `LOCAL_NED`。[lidar_transfer.py](scripts/lidar_transfer.py) 把 `/Odometry` 转给 MAVROS 的视觉位姿接口，并将 MAVROS IMU 数据转发到 `/livox/imu`。 |
+| 三维建图与定位 | 操控页调用 `indooruav_localize` 建图、保存 PCD，或加载已有 PCD 做重定位。定位成功后，航点录制和跟踪使用 `map` 坐标系下的 `/Odometry_global`。 |
+| 航点录制与二维地图 | [sim_waypoint_recorder.launch](launch/sim_waypoint_recorder.launch) 支持新建和续录。手动记录停留点，自动录制穿越点。可用所选 PCD 和航线生成二维地图、停留点像素坐标和坐标变换。 |
+| 手动飞行与独立跟踪 | 手动飞行可起降、点按调速和归零悬停。独立跟踪由 `indooruav_waypoint` 执行所选航线，支持执行、暂停、继续和显式降落。 |
+| Core 巡检 | [metro_sim2_core.launch](launch/metro_sim2_core.launch) 接入 Core 状态机和航点跟踪。[仿真桥接](scripts/metro_sim2_core_bridge.py) 处理起飞、末停留点降落、媒体动作回执及任务完成。当前拍照录像使用模拟回执，三个航段的避障开关均为 `off`，见 [Core 仿真配置](config/metro_sim2_core.yaml)。 |
+
+[操控页脚本](scripts/sim_launcher_gui.py) 提供四个操作页和实时日志。[运行模块](scripts/sim_launcher_runtime.py) 管理 ROS Master、仿真时钟和子进程，检查定位和飞控反馈，并让手飞、独立跟踪和 Core 三个控制入口互斥。
 
 ## 快速开始
-1. 原版fastlio定位功能
+
+在 Ubuntu1 的 WSLg 终端中运行。现有环境使用 ROS Noetic、Gazebo Classic、PX4 SITL 和 MID360 驱动工作空间。
+
 ```bash
-roslaunch indooruav_simulate fastlio_bringup.launch 
+cd /home/dio/Project/IndoorUavInspection2/catkin_ws
+source /opt/ros/noetic/setup.bash
+source /home/dio/Project/MID360/catkin_ws/devel/setup.bash --extend
+catkin_make -j3 -l3
+source devel/setup.bash --extend
+rosrun indooruav_simulate sim_launcher_gui.py
 ```
 
----
-## 目录
+首次构建或修改代码后运行 `catkin_make`。已有构建时，加载环境后可直接运行启动器。默认 ROS Master 地址为 `http://127.0.0.1:11311`，首次启用仿真组件时可由启动器创建。
 
-- [uav\_simulate](#indooruav_simulate)
-  - [快速开始](#快速开始)
-  - [目录](#目录)
-  - [功能简介](#功能简介)
-  - [系统依赖](#系统依赖)
-  - [工作空间结构](#工作空间结构)
-  - [功能一：基于 Mid-360 的 FAST-LIO 激光定位仿真](#功能一基于-mid-360-的-fast-lio-激光定位仿真)
-    - [步骤一：创建工作空间](#步骤一创建工作空间)
-    - [步骤二：导入启动文件](#步骤二导入启动文件)
-    - [步骤三：导入模型文件](#步骤三导入模型文件)
-    - [步骤四：配置 setup.bash](#步骤四配置-setupbash)
-    - [步骤五：安装 Mid-360 驱动与仿真插件](#步骤五安装-mid-360-驱动与仿真插件)
-      - [1. Livox-SDK2](#1-livox-sdk2)
-      - [2. livox\_ros\_driver2](#2-livox_ros_driver2)
-      - [3. livox\_laser\_simulation（Mid-360 Gazebo 插件）](#3-livox_laser_simulationmid-360-gazebo-插件)
-    - [步骤六：装载 Mid-360 雷达模型](#步骤六装载-mid-360-雷达模型)
-      - [1. 下载并导入模型资源](#1-下载并导入模型资源)
-      - [2. 修改模型文件](#2-修改模型文件)
-      - [3. 挂载雷达到无人机](#3-挂载雷达到无人机)
-      - [4. 调整 IMU 位置](#4-调整-imu-位置)
-    - [步骤七：安装并配置 FAST-LIO](#步骤七安装并配置-fast-lio)
-      - [1. 系统依赖](#1-系统依赖)
-      - [2. 升级编译器至 GCC/G++ 9](#2-升级编译器至-gccg-9)
-      - [3. 安装 Intel TBB 库](#3-安装-intel-tbb-库)
-      - [4. 下载并修改 FAST-LIO](#4-下载并修改-fast-lio)
-    - [步骤八：配置激光定位](#步骤八配置激光定位)
-      - [1. 修改 livox\_points\_plugin](#1-修改-livox_points_plugin)
-      - [2. 配置 PX4 使用激光定位](#2-配置-px4-使用激光定位)
-      - [3. 里程计桥接节点](#3-里程计桥接节点)
-    - [步骤九：启动与测试](#步骤九启动与测试)
-  - [话题说明](#话题说明)
-  - [注意事项](#注意事项)
+## 操控页使用流程
 
----
+1. 在「环境与地图」依次启动 Gazebo / PX4 SITL、MAVROS 和雷达 / IMU 桥接。需要新地图时启动建图，保存 PCD 到 `indooruav_localize/map3d`。使用现有地图时选择 `metro_sim2.pcd` 并启动定位，等待重定位成功和新鲜的全局里程计。切换建图和定位时先停止当前节点。
+2. 在「录制与二维地图」选择已有航线，或创建、续录航线。录制时先后标记首末停留点，两点之外的穿越点会在保存时裁掉。自动录制默认每 3 仿真秒记一个穿越点，保存会结束自动录制。航线 YAML 存在 `indooruav_waypoint/waypoints`，默认示例为 `metro_sim2_north_corridor.yaml`。
+3. 手飞时，在「手动飞行」启动控制器，显式起飞后点击「启用点按」。方向按钮累加速度，需要悬停时点击「归零悬停」。使用独立跟踪时，在「任务飞行」启动独立跟踪，起飞后点击「执行 / 继续」，结束后显式降落。
+4. 执行完整巡检时，在「任务飞行」启动 Core，等状态到 `Await` 后点击「开始任务」。Core 依次执行起飞、巡航和降落，在末停留点附近着地。默认水平、升降巡航限速分别为 `0.35 m/s`、`0.20 m/s`，修改后重启相应控制入口。
+5. 确认 PX4 已着地且解除武装后，停止飞行入口和录制器，再依次停止建图或定位、桥接、MAVROS、Gazebo。进程日志、二维地图和像素坐标成果写入项目的 `outputs/sim_launcher/<会话目录>`。
+
+## 离线回归
+
+按快速开始加载 ROS 和 catkin 环境后，在 `catkin_ws` 运行以下命令。测试覆盖控制入口互斥、ROS 反馈、地图保存保护、录制保护和航线参数。
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B -m unittest discover -s src/indooruav_simulate/test -p test_sim_launcher_offline.py -v
+```
+
+## 地铁三航点 Core 命令行联调
+
+在每个终端加载「快速开始」中的 ROS 环境，并按本机 PX4 安装配置 Gazebo 环境。在同一个 ROS master 下依次启动，分别保留这些终端。若独立航点测试仍在运行，先确认 PX4 已在地面并上锁，再关闭其 `metro_sim2_waypoint_tracking.launch`。两种入口共用跟踪器和控制器的节点名称。
+
+```bash
+roslaunch indooruav_simulate msg_MID360.launch world:="$(rospack find indooruav_simulate)/worlds/metro_inspection_simple.world"
+roslaunch indooruav_simulate px4.launch velocity_frame:=LOCAL_NED
+rosrun indooruav_simulate lidar_transfer.py
+roslaunch indooruav_localize localize.launch pcd_name:=metro_sim2.pcd
+roslaunch indooruav_simulate metro_sim2_core.launch
+```
+
+等到适配节点输出 `Bridge ready`。确认 `/slam_reloc_check` 返回 `status: True`，`/Odometry_global` 在 `map` 坐标系下持续更新，MAVROS 已连接、`armed: False`、`landed_state: 1`。状态话题应显示 `Await`。
+
+```bash
+rosservice call /slam_reloc_check 'code: true'
+rostopic echo -n 1 /Odometry_global
+rostopic echo -n 1 /solo_0/mavros/state
+rostopic echo -n 1 /solo_0/mavros/extended_state
+rostopic echo -n 1 /indooruav_core/state_machine/state
+```
+
+确认后在一个终端调用一次 Core 的任务开始服务。
+
+```bash
+rosservice call /indooruav_core/state_machine_event/takeoff_command '{}'
+```
+
+验收时，`/indooruav_core/state_machine/state` 应依次发布 `CheckBeforeTakeOff`、`TakeOff`、`Cruise`、`Land`、`Await`。`/Odometry_waypointsid` 应依次发布 `1`、`2`、`3`。适配节点在日志中记录三个模拟拍照请求和媒体动作回执。末点悬停约 1.8 m 后由 Core 调用降落，日志应先出现 `Touchdown confirmed`，随后出现 `Delivered Core event land_complete`。着地以本轮 `Land` 之后 MAVROS 发布的 `landed_state: 1` 与 `armed: False` 为准。
+
+预检失败时 Core 回到 `Await`，排除日志中的原因后可重新启动任务。起飞失败时 Core 留在 `TakeOff`，确认 PX4 已着地上锁后再重启专用入口。自动降落请求超时后 Core 留在 `Land`，继续监视着地和上锁，飞控状态可在 QGC 查看。
+
+## 历史资料
+
+独立 Stage 1、PX4 矩形回归、Stage 2、Stage 3、Hover 和 Clock 实验的源码与历史说明位于 `../99other/docs/避障相关归档文件/`。
+
+<details>
+<summary>早期 FAST-LIO 接入笔记</summary>
+
+以下内容记录早期工作空间的安装、模型和 PX4 配置。上方快速开始使用当前地铁仿真环境。
 
 ## 功能简介
 
@@ -85,7 +124,6 @@ catkin_ws/
 └── src/
     ├── indooruav_simulate/              # 本功能包
     │   ├── launch/
-    │   │   ├── fastlio_bringup.launch   # 一键启动入口
     │   │   ├── msg_MID360.launch        # 仿真环境启动
     │   │   └── px4.launch               # MAVROS 启动
     │   ├── models/
@@ -446,21 +484,9 @@ chmod +x scripts/lidar_transfer.py
 
 ---
 
-### 步骤九：启动与测试
+### 旧版 QGC 联调记录
 
-完成全部配置后，一键启动仿真与激光定位：
-
-```bash
-source ~/catkin_ws/devel/setup.bash
-roslaunch indooruav_simulate fastlio_bringup.launch
-```
-
-`fastlio_bringup.launch` 会依次启动：
-
-1. `msg_MID360.launch` — Gazebo 仿真环境及无人机模型
-2. `px4.launch` — MAVROS 节点
-3. `mapping_mid360.launch` — FAST-LIO 激光里程计
-4. `lidar_transfer.py` — 里程计桥接节点
+旧版一键入口 `fastlio_bringup.launch` 属于早期工作空间。当前地铁仿真请使用上方的快速开始。
 
 启动后，打开手机上的 **QGroundControl（QGC）**，确认以下内容：
 
@@ -492,3 +518,5 @@ roslaunch indooruav_simulate fastlio_bringup.launch
 - **Livox-SDK2**：只需安装一次，无需重复编译。
 - **EKF2 参数**：修改 `rcS` 后，每次重启仿真前务必删除 `~/.ros/eeprom/parameters*` 和 `~/.ros/sitl*`。
 - **局域网通信**：使用手机地面站时，手机与运行仿真的电脑需在同一局域网下。
+
+</details>

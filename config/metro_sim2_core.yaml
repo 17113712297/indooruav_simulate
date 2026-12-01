@@ -1,0 +1,28 @@
+indooruav_waypoint:
+  waypoint_tracker:
+    avoidance:
+      climb: {enabled: false, mode: 'off'}
+      roof_cruise: {enabled: false, mode: 'off'}
+      descend: {enabled: false, mode: 'off'}
+
+indooruav_core:
+  action:
+    await: /metro_sim2_core_bridge/action/await
+    check_before_takeoff: /metro_sim2_core_bridge/action/check
+    takeoff: /metro_sim2_core_bridge/action/takeoff
+    cruise: /indooruav_controller/waypoint_tracker/start
+    land: /metro_sim2_core_bridge/action/land
+    charge: /metro_sim2_core_bridge/action/charge
+    data_collection: /metro_sim2_core_bridge/action/data_collection
+    notify_http_post_land_workflow: /metro_sim2_core_bridge/action/post_land_workflow
+    notify_waypoint_tracker_disable: /indooruav_controller/waypoint_tracker/stop
+    pause_waypoint_tracker: /indooruav_controller/waypoint_tracker/pause
+    resume_waypoint_tracker: /indooruav_controller/waypoint_tracker/start
+    return_waypoint_tracker: /indooruav_controller/waypoint_tracker/return
+    notify_uav_open_light: /metro_sim2_core_bridge/action/light_open
+    notify_uav_close_light: /metro_sim2_core_bridge/action/light_close
+    notify_uav_video_recording_start: /metro_sim2_core_bridge/action/video_start
+    notify_uav_video_recording_stop: /metro_sim2_core_bridge/action/video_stop
+    notify_uav_switch_video_mode: /metro_sim2_core_bridge/action/camera_mode_video
+    notify_uav_switch_photo_mode: /metro_sim2_core_bridge/action/camera_mode_photo
+    set_gimbal_angle: /metro_sim2_core_bridge/action/gimbal_angle

@@ -1,0 +1,829 @@
+"""Process ownership, ROS feedback, and actions for the simulation launcher."""
+
+import dataclasses
+import fcntl
+import hashlib
+import ipaddress
+import logging
+import math
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+import uuid
+import xmlrpc.client
+
+from geometry_msgs.msg import PoseStamped, Twist
+from mavros_msgs.msg import ExtendedState, State
+from nav_msgs.msg import Odometry
+from rosgraph_msgs.msg import Clock
+from sensor_msgs.msg import Imu
+from std_msgs.msg import String
+import rospy
+import yaml
+
+from metro_sim2_core_bridge import route_stops, valid_pose
+
+
+MAVROS = "/solo_0/mavros"
+CONTROLLER = "/indooruav_controller/controller_simulate"
+TRACKER = "/indooruav_controller/waypoint_tracker"
+CORE = "/indooruav_core/state_machine"
+EVENT = "/indooruav_core/state_machine_event"
+RECORDER = "/indooruav_controller/waypoint_recorder"
+MANUAL_INPUT = "/sim_launcher/manual/cmd_vel"
+CONTROL = ("manual", "tracker", "core")
+SETPOINTS = (MAVROS + "/setpoint_velocity/cmd_vel", MAVROS + "/setpoint_raw/local")
+DEFAULT_ROUTE = "metro_sim2_north_corridor.yaml"
+DEFAULT_MAP = "metro_sim2.pcd"
+FRESH_POSE = 0.5
+LABELS = {
+    "master": "ROS master", "world": "Gazebo / PX4 SITL", "mavros": "MAVROS",
+    "relay": "雷达 / IMU 桥接", "mapping": "建图", "localize": "定位",
+    "recorder": "航点录制", "tracker": "独立跟踪", "core": "Core 任务", "manual": "手动控制",
+}
+NODES = {
+    "world": {"/gazebo", "/gazebo_gui", "/solo_0/sitl_0"},
+    "mavros": {"/solo_0/mavros"},
+    "relay": {"/fastlio_to_mavros"},
+    "mapping": {"/map_builder_node"},
+    "localize": {"/localizer_node"},
+    "recorder": {"/waypoint_recorder_node"},
+    "tracker": {"/waypoint_tracker_node"},
+    "core": {"/indooruav_core", "/metro_sim2_core_bridge"},
+    "manual": {"/controller_simulate_node"},
+}
+DEPENDENTS = {
+    "world": ("mavros", "relay", "mapping", "localize", "recorder", *CONTROL),
+    "mavros": ("relay", "mapping", "localize", "recorder", *CONTROL),
+    "relay": ("mapping", "localize", "recorder", *CONTROL),
+    "mapping": CONTROL, "localize": ("recorder", *CONTROL),
+}
+
+
+class MasterTransport(xmlrpc.client.Transport):
+    def make_connection(self, host):
+        connection = super().make_connection(host)
+        connection.timeout = 0.5
+        return connection
+
+
+@dataclasses.dataclass
+class RosGraph:
+    online: bool = False
+    nodes: set = dataclasses.field(default_factory=set)
+    publishers: dict = dataclasses.field(default_factory=dict)
+    services: dict = dataclasses.field(default_factory=dict)
+    map_name: str = ""
+    velocity_frame: str = ""
+    checked: float = 0.0
+    launcher_subscribed: bool = False
+
+
+def loopback_master(uri):
+    parts = urlsplit(uri)
+    try:
+        host = parts.hostname
+        address = ipaddress.ip_address(socket.gethostbyname(host))
+        valid = (parts.scheme == "http" and address.is_loopback and parts.port
+                 and not parts.username and not parts.password and parts.path in ("", "/")
+                 and not parts.query and not parts.fragment)
+    except (OSError, TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise ValueError("ROS_MASTER_URI 必须是本机回环地址，例如 http://127.0.0.1:11311")
+    return f"http://127.0.0.1:{parts.port}", parts.port
+
+
+def filename(value, suffix):
+    name = value.strip()
+    if name.endswith(suffix):
+        name = name[:-len(suffix)]
+    if not name or name.startswith(".") or not all(c.isalnum() or c in "_-" for c in name):
+        raise ValueError(f"文件名仅允许字母、数字、下划线和连字符（{suffix}）")
+    return name + suffix
+
+
+def bounded(value, label, low, high):
+    number = float(value)
+    if not math.isfinite(number) or not low <= number <= high:
+        raise ValueError(f"{label}应在 {low}–{high} 之间")
+    return number
+
+
+def child_environment(workspace, px4, driver):
+    setups = (Path("/opt/ros/noetic/setup.bash"), driver / "devel/setup.bash",
+              workspace / "devel/setup.bash", px4 / "Tools/setup_gazebo.bash")
+    build = px4 / "build/px4_sitl_default"
+    for path in (*setups, build / "bin/px4"):
+        if not path.is_file():
+            raise RuntimeError(f"找不到仿真环境文件 {path}")
+    script = """
+set -e
+source "$1" >&2
+source "$2" --extend >&2
+source "$3" --extend >&2
+source "$4" "$5" "$6" >&2
+export ROS_PACKAGE_PATH="${ROS_PACKAGE_PATH:+$ROS_PACKAGE_PATH:}$5:$5/Tools/sitl_gazebo"
+env -0
+"""
+    result = subprocess.run(["bash", "-c", script, "sim-launcher", *map(str, setups), str(px4), str(build)],
+                            capture_output=True, timeout=20)
+    if result.returncode:
+        raise RuntimeError(f"无法加载 ROS/PX4 环境 {os.fsdecode(result.stderr).strip()}")
+    return dict(os.fsdecode(entry).split("=", 1) for entry in result.stdout.split(b"\0") if entry)
+
+
+def convert_map(pcd, route, scripts, output):
+    stops = route_stops(route)
+    folder = Path(tempfile.mkdtemp(prefix="map2d-", dir=output))
+    image, pixels, transform = (folder / name for name in ("map.png", "stop_pixels.yaml", "transform.yaml"))
+    derived = folder / "route_for_projection.yaml"
+    source = yaml.safe_load(route.read_text(encoding="utf-8"))
+    source["map3d_name"] = pcd.stem
+    for waypoint in source["waypoints"]:
+        for key in ("x", "y", "z", "yaw_deg"):
+            waypoint[key] = float(waypoint[key])
+    derived.write_text(yaml.safe_dump(source, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    with (folder / "conversion.log").open("w", encoding="utf-8") as log:
+        for command in (
+            [scripts / "pcd_to_2d.py", derived, "--pcd", pcd, "--output", image, "--transform", transform],
+            [scripts / "odometry_to_pixel_offline.py", derived, "--output", pixels, "--sequence"],
+        ):
+            if command[0].name == "odometry_to_pixel_offline.py":
+                from PIL import Image
+                with Image.open(image) as png:
+                    png.verify()
+                meta = yaml.safe_load(transform.read_text(encoding="utf-8"))
+                keys = ("map2d_scale_x", "map2d_scale_y", "map2d_origin_px_x",
+                        "map2d_origin_px_y", "map2d_rotation_deg")
+                values = tuple(float(meta[key]) for key in keys)
+                if not all(map(math.isfinite, values)) or min(values[:2]) <= 0:
+                    raise RuntimeError("二维地图的坐标变换无效")
+                source.update(meta)
+                derived.write_text(yaml.safe_dump(source, sort_keys=False, allow_unicode=True), encoding="utf-8")
+            result = subprocess.run([sys.executable, *map(str, command)], stdout=log,
+                                    stderr=subprocess.STDOUT, timeout=120)
+            if result.returncode:
+                raise RuntimeError(f"二维地图生成失败。查看 {folder / 'conversion.log'}")
+    entries = yaml.safe_load(pixels.read_text(encoding="utf-8"))
+    if (len(entries) != len(stops)
+            or any(not all(math.isfinite(entry[key]) for key in ("px", "py")) for entry in entries)):
+        raise RuntimeError(f"停留点像素坐标与航线不匹配。查看 {folder}")
+    meta.update(pcd=str(pcd), route=str(route), image=image.name, stop_pixels=pixels.name)
+    derived.unlink()
+    transform.write_text(yaml.safe_dump(meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return folder, values
+
+
+class Simulator:
+    def __init__(self, workspace, px4, driver, output, notice):
+        self.workspace = workspace
+        self.px4 = px4
+        self.driver = driver
+        self.output = output
+        self.notice = notice
+        self.logger = logging.getLogger("sim_launcher")
+        log_file = logging.FileHandler(output / "launcher.log", encoding="utf-8")
+        log_file.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        self.logger.addHandler(log_file)
+        self.logger.setLevel(logging.INFO)
+        self.run_cwd = output / "ros-home"
+        self.run_cwd.mkdir()
+        src = workspace / "src"
+        self.paths = {pkg: src / f"indooruav_{pkg}" for pkg in ("localize", "simulate", "waypoint")}
+        self.maps = self.paths["localize"] / "map3d"
+        self.routes = self.paths["waypoint"] / "waypoints"
+        master, port = loopback_master(os.environ.get("ROS_MASTER_URI", "http://127.0.0.1:11311"))
+        self.lock_file = (output.parent / f".ros-{port}.lock").open("a")
+        try:
+            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("这个 ROS master 已由另一个仿真启动器管理") from error
+        self.master = master
+        os.environ.update(ROS_MASTER_URI=master, ROS_IP="127.0.0.1", ROS_HOME=str(self.run_cwd),
+                          ROS_LOG_DIR=str(self.run_cwd / "log"))
+        os.environ.pop("ROS_HOSTNAME", None)
+        os.environ.pop("ROS_NAMESPACE", None)
+        self.env = None
+        self.processes = {}
+        self.process_lock = threading.Lock()
+        self.logs = {}
+        self.graph = RosGraph()
+        self.samples = {}
+        self.samples_lock = threading.Lock()
+        self.finished = threading.Event()
+        self.ros_ready = False
+        self.subscribers = []
+        self.publisher_lock = threading.Lock()
+        self.publisher = None
+        self.manual_source = None
+        self.manual_enabled = False
+        self.velocity = (0.0, 0.0, 0.0, 0.0)
+        self.recorder_path = None
+        self.recorder_saved_revision = None
+        self.recorder_auto = False
+        self.reloc = None
+        self.reloc_check_time = 0.0
+        self.fcu_seen = False
+        self.mavros_ground_stop = False
+        self.control_paths = {}
+        self.control_route_hashes = {}
+        self.last_reports = {}
+
+    def log(self, message):
+        self.logger.info(message)
+        self.notice(message)
+
+    def call_master(self, request, *args):
+        with xmlrpc.client.ServerProxy(self.master, transport=MasterTransport()) as master:
+            code, message, value = getattr(master, request)("/sim_launcher", *args)
+            if code != 1:
+                raise RuntimeError(message)
+            return value
+
+    def read_graph(self):
+        try:
+            pubs, subs, services = self.call_master("getSystemState")
+            nodes = {node for group in (pubs, subs, services) for _, names in group for node in names}
+            def param(name):
+                try:
+                    return self.call_master("getParam", name)
+                except RuntimeError:
+                    return ""
+            return RosGraph(True, nodes, dict(pubs), dict(services),
+                            param("/localizer/auto_reloc/pcd_name") if "/localizer_node" in nodes else "",
+                            param(MAVROS + "/setpoint_velocity/mav_frame") if "/solo_0/mavros" in nodes else "",
+                            time.monotonic(), "/sim_launcher" in dict(subs).get("/clock", ()))
+        except (OSError, RuntimeError, xmlrpc.client.Error):
+            return RosGraph()
+
+    def monitor(self):
+        while not self.finished.is_set():
+            self.graph = self.read_graph()
+            if self.graph.online and (not self.ros_ready or not self.graph.launcher_subscribed):
+                try:
+                    self.connect()
+                except (rospy.ROSException, OSError) as error:
+                    self.log(f"ROS 反馈连接失败 {error}")
+            for label, key in (("Core", "core"), ("航点跟踪", "tracker"), ("PX4", "state")):
+                info = self.core_state() if key == "core" else self.sample(key, None, 3.0)
+                if info is not None:
+                    report = (f"{info.mode} | 已解锁={info.armed} | 已连接={info.connected}"
+                              if key == "state" else info.data)
+                    if self.last_reports.get(key) != report:
+                        self.last_reports[key] = report
+                        self.log(f"{label} · {report}")
+            self.finished.wait(0.5)
+
+    def monitor_reloc(self):
+        while not self.finished.is_set():
+            if "/slam_reloc_check" in self.graph.services:
+                try:
+                    self.check_reloc()
+                except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                    self.reloc = None
+            else:
+                self.reloc = None
+            self.finished.wait(1.0)
+
+    def connect(self):
+        if not self.ros_ready:
+            # The launcher checks its own /clock samples against wall time.
+            rospy.init_node("sim_launcher", disable_signals=True, disable_rostime=True)
+        else:
+            # rospy retains local handles when a restarted master loses their registrations.
+            with self.publisher_lock:
+                publisher = self.publisher
+                self.publisher = None
+            if publisher is not None:
+                publisher.unregister()
+            for subscriber in self.subscribers:
+                subscriber.unregister()
+            self.subscribers.clear()
+            with self.samples_lock:
+                self.samples.clear()
+            self.log("ROS 反馈注册已丢失，正在重新订阅并等待新数据")
+        specs = (
+            ("/clock", Clock, "clock"), ("/Odometry", Odometry, "local_odom"),
+            ("/Odometry_global", Odometry, "map_odom"), (CORE + "/state", String, "core"),
+            (TRACKER + "/status", String, "tracker"), (MAVROS + "/state", State, "state"),
+            (MAVROS + "/extended_state", ExtendedState, "extended"),
+            (MAVROS + "/local_position/pose", PoseStamped, "px4_pose"), ("/livox/imu", Imu, "imu"),
+        )
+        for topic, kind, key in specs:
+            self.subscribers.append(rospy.Subscriber(topic, kind, self.receive, key, queue_size=1))
+        publisher = rospy.Publisher(MANUAL_INPUT, Twist, queue_size=1)
+        with self.publisher_lock:
+            self.publisher = publisher
+        self.ros_ready = True
+
+    def receive(self, message, key):
+        with self.samples_lock:
+            self.samples[key] = message, time.monotonic()
+            if key == "state" and message.connected:
+                self.fcu_seen = True
+                self.mavros_ground_stop = False
+
+    def sample(self, key, stamp_age=None, receipt_age=FRESH_POSE):
+        with self.samples_lock:
+            item = self.samples.get(key)
+            clock = self.samples.get("clock")
+        now = time.monotonic()
+        if item is None or now - item[1] > receipt_age:
+            return None
+        message = item[0]
+        if stamp_age is not None:
+            if clock is None or now - clock[1] > FRESH_POSE:
+                return None
+            stamp = message.header.stamp
+            if stamp.is_zero() or not -0.05 <= (clock[0].clock - stamp).to_sec() <= stamp_age:
+                return None
+        return message
+
+    def core_state(self, graph=None):
+        graph = graph if graph is not None else self.graph
+        if graph.publishers.get(CORE + "/state"):
+            # Core publishes a latched state on transitions, including Await.
+            return self.sample("core", None, math.inf)
+        return None
+
+    def pose(self, key):
+        message = self.sample(key, FRESH_POSE)
+        if message is None:
+            return None
+        if key in ("map_odom", "local_odom"):
+            if message.header.frame_id != ("map" if key == "map_odom" else "local"):
+                return None
+            pose = message.pose.pose
+        else:
+            pose = message.pose
+        return pose if valid_pose(pose) else None
+
+    def grounded(self):
+        state = self.sample("state", 3.0, 3.0)
+        extended = self.sample("extended", 3.0, 3.0)
+        return (state is not None and state.connected and not state.armed and bool(state.mode)
+                and state.mode != "OFFBOARD" and extended is not None
+                and extended.landed_state == ExtendedState.LANDED_STATE_ON_GROUND)
+
+    def offboard(self):
+        state = self.sample("state", 3.0, 3.0)
+        return state is not None and state.connected and state.armed and state.mode == "OFFBOARD"
+
+    def owned(self, key):
+        with self.process_lock:
+            process = self.processes.get(key)
+            return process is not None and process.poll() is None
+
+    def active(self, key, graph):
+        if key == "manual" and (NODES["tracker"] | NODES["core"]) & graph.nodes:
+            return self.owned(key)
+        if key == "tracker" and NODES["core"] & graph.nodes:
+            return self.owned(key)
+        return self.owned(key) or bool(NODES[key] & graph.nodes)
+
+    def environment(self):
+        if self.env is None:
+            self.env = child_environment(self.workspace, self.px4, self.driver)
+            self.env.update(ROS_HOME=str(self.run_cwd), ROS_LOG_DIR=str(self.run_cwd / "log"),
+                            PYTHONUNBUFFERED="1")
+        return self.env
+
+    def spawn(self, key, command):
+        env = self.environment()
+        if self.owned(key):
+            raise RuntimeError(f"{LABELS[key]}已经由本窗口启动")
+        with tempfile.NamedTemporaryFile(prefix=f"{key}-", suffix=".log", dir=self.output, delete=False) as log:
+            process = subprocess.Popen(command, env=env, cwd=self.run_cwd, stdout=log,
+                                       stderr=subprocess.STDOUT, start_new_session=True)
+        with self.process_lock:
+            self.processes[key] = process
+            self.logs[key] = Path(log.name)
+        self.log(f"启动 {LABELS[key]} · {Path(log.name).name}")
+        threading.Thread(target=self.tail, args=(key, process, log.name), daemon=True).start()
+
+    def tail(self, key, process, path):
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            while True:
+                line = stream.readline()
+                if line:
+                    self.log(f"[{key}] {line.rstrip()}")
+                elif process.poll() is not None or self.finished.wait(0.1):
+                    break
+        if process.poll() is not None:
+            self.log(f"{LABELS[key]}退出 · {process.returncode}")
+
+    def ensure_master(self):
+        graph = self.read_graph()
+        if graph.online:
+            return graph
+        if not self.owned("master"):
+            self.spawn("master", ["roscore", "-p", str(urlsplit(self.master).port)])
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            graph = self.read_graph()
+            if graph.online:
+                return graph
+            if not self.owned("master"):
+                break
+            time.sleep(0.2)
+        raise RuntimeError("ROS master 未就绪，请查看 ROS master 日志")
+
+    def require_graph(self):
+        graph = self.read_graph()
+        if not graph.online:
+            raise RuntimeError("ROS master 无法连接")
+        return graph
+
+    def selected(self, directory, value, suffix, existing=True):
+        if existing:
+            name = value.strip()
+            if Path(name).name != name or not name.endswith(suffix):
+                raise ValueError(f"请选择一个 {suffix} 文件")
+            path = directory / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"找不到文件 {path}")
+            return path
+        return directory / filename(value, suffix)
+
+    def require_relay(self, graph):
+        if not (self.active("relay", graph) and graph.publishers.get("/livox/lidar")
+                and self.sample("imu", FRESH_POSE) is not None):
+            raise RuntimeError("等待 Mid-360 数据与 /livox/imu。先确认仿真、MAVROS 与桥接都已就绪")
+
+    def require_localized(self, graph, selected_map=None):
+        if not self.active("localize", graph) or self.pose("map_odom") is None:
+            raise RuntimeError("等待定位节点发布新鲜的 /Odometry_global")
+        if selected_map is not None and graph.map_name != selected_map:
+            raise RuntimeError("选中的地图与本次定位使用的 PCD 不一致")
+        if not self.check_reloc():
+            raise RuntimeError("/slam_reloc_check 尚未通过")
+
+    def flight_conflicts(self, graph, owner):
+        if owner is None:
+            return (any(self.active(key, graph) for key in CONTROL)
+                    or any(graph.publishers.get(topic) for topic in SETPOINTS)
+                    or any(graph.services.get(service) for service in
+                           (CONTROLLER + "/takeoff", TRACKER + "/start", EVENT + "/takeoff_command")))
+        allowed = {"/controller_simulate_node"}
+        publishers = {node for topic in SETPOINTS for node in graph.publishers.get(topic, ())}
+        if publishers - allowed:
+            return True
+        if owner == "manual":
+            other = set(graph.publishers.get(MANUAL_INPUT, ())) - {"/sim_launcher"}
+            return bool(other or NODES["tracker"] & graph.nodes or NODES["core"] & graph.nodes)
+        return owner == "tracker" and bool(NODES["core"] & graph.nodes)
+
+    def start(self, key, *, map_name="", route_name="", xy="0.35", z="0.20", interval="3", resume=False):
+        graph = self.ensure_master()
+        if self.active(key, graph):
+            raise RuntimeError(f"{LABELS[key]}已经运行，现有进程继续保留")
+        if key == "world":
+            if (self.flight_conflicts(graph, None) or self.active("mavros", graph)
+                    or "/gazebo/get_world_properties" in graph.services):
+                raise RuntimeError("发现已有 PX4 或飞行控制节点。先在原终端检查它们")
+            command = ["roslaunch", "indooruav_simulate", "msg_MID360.launch",
+                       f"world:={self.paths['simulate'] / 'worlds/metro_inspection_simple.world'}"]
+        elif key == "mavros":
+            if "/gazebo/get_world_properties" not in graph.services:
+                raise RuntimeError("等待 Gazebo 场景服务")
+            if not graph.launcher_subscribed or self.sample("clock") is None:
+                raise RuntimeError("等待启动器收到 Gazebo 的 /clock 数据")
+            self.mavros_ground_stop = False
+            command = ["roslaunch", "indooruav_simulate", "px4.launch", "velocity_frame:=LOCAL_NED"]
+        elif key == "relay":
+            if any(graph.publishers.get(topic) for topic in ("/livox/imu", MAVROS + "/vision_pose/pose")):
+                raise RuntimeError("发现已有 IMU 或视觉位姿转发节点，请保留原转发入口")
+            if not (graph.publishers.get(MAVROS + "/imu/data") and self.sample("clock")
+                    and graph.publishers.get("/livox/lidar")):
+                raise RuntimeError("等待 MAVROS IMU、Mid-360 数据和 /clock")
+            command = ["rosrun", "indooruav_simulate", "lidar_transfer.py"]
+        elif key in ("mapping", "localize"):
+            self.require_relay(graph)
+            if self.fcu_seen and not self.grounded():
+                raise RuntimeError("请在 PX4 着地上锁后切换建图或定位")
+            other = "mapping" if key == "localize" else "localize"
+            if self.active(other, graph) or "/rviz" in graph.nodes:
+                raise RuntimeError("建图、定位和它们使用的 RViz 节点必须分别启动")
+            command = ["roslaunch", "indooruav_localize", key + ".launch"]
+            if key == "localize":
+                pcd = self.selected(self.maps, map_name, ".pcd")
+                command.append(f"pcd_name:={pcd.name}")
+                self.reloc = None
+        elif key == "recorder":
+            pcd = self.selected(self.maps, map_name, ".pcd")
+            self.require_localized(graph, pcd.name)
+            path = self.selected(self.routes, route_name, ".yaml", existing=resume)
+            if not resume and (path.exists() or path.is_symlink()):
+                raise RuntimeError("航点文件已存在。选择明确续录或另取文件名")
+            period = bounded(interval, "自动录制间隔（秒）", 0.5, 300.0)
+            command = ["roslaunch", "indooruav_simulate", "sim_waypoint_recorder.launch",
+                       f"waypoints:={path}", f"map3d_name:={pcd.stem}", f"interval:={period}",
+                       f"resume:={str(resume).lower()}"]
+            self.recorder_path = path
+            self.recorder_saved_revision = None
+            self.recorder_auto = False
+        else:
+            command = self.control_command(key, graph, map_name, route_name, xy, z)
+        if key == "core":
+            with self.samples_lock:
+                self.samples.pop("core", None)
+        self.spawn(key, command)
+        if key == "recorder":
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and self.owned(key):
+                if RECORDER + "/record_transition" in self.require_graph().services:
+                    try:
+                        self.recorder_saved_revision = self.record_state()["revision"]
+                    except RuntimeError:
+                        self.terminate(key)
+                        raise
+                    return
+                time.sleep(0.2)
+            self.terminate(key)
+            raise RuntimeError("航点录制服务未就绪")
+
+    def control_command(self, key, graph, map_name, route_name, xy, z):
+        if self.flight_conflicts(graph, None):
+            raise RuntimeError("手动、独立跟踪与 Core 共用控制器。先关闭已有控制入口")
+        if not self.grounded() or self.pose("px4_pose") is None:
+            raise RuntimeError("等待 PX4 新鲜位置反馈，并确认已着地、上锁、退出 OFFBOARD")
+        if graph.velocity_frame != "LOCAL_NED":
+            raise RuntimeError("MAVROS 速度坐标系需为 LOCAL_NED。请确认原启动配置")
+        if key == "manual" and self.active("mapping", graph):
+            self.manual_source = "local_odom"
+            topic, frame = "/Odometry", "local"
+        else:
+            pcd = self.selected(self.maps, map_name, ".pcd")
+            self.require_localized(graph, pcd.name)
+            if key == "manual":
+                self.manual_source = "map_odom"
+                topic, frame = "/Odometry_global", "map"
+        if key == "manual":
+            if self.pose(self.manual_source) is None:
+                raise RuntimeError("等待手动飞行所需的里程计")
+            return ["roslaunch", "indooruav_controller", "metro_sim_controller.launch",
+                    f"odometry_topic:={topic}", f"odometry_frame:={frame}",
+                    f"cmd_vel:={MANUAL_INPUT}", "relative_takeoff:=true", "takeoff_altitude:=1.0"]
+        route = self.selected(self.routes, route_name, ".yaml")
+        source = yaml.safe_load(route.read_text(encoding="utf-8"))
+        map_metadata = source.get("map3d_name")
+        if map_metadata and map_metadata not in (pcd.name, pcd.stem):
+            raise RuntimeError("航线的 map3d_name 与正在使用的 PCD 不一致")
+        x, y, altitude = route_stops(route)[0]
+        altitude = bounded(altitude, "首停留点高度（米）", 0.3, 10.0)
+        horizontal = bounded(xy, "水平巡航速度（m/s）", 0.05, 1.0)
+        vertical = bounded(z, "升降巡航速度（m/s）", 0.05, 0.5)
+        command = (["roslaunch", "indooruav_simulate", "metro_sim2_core.launch"] if key == "core" else
+                   ["roslaunch", "indooruav_waypoint", "metro_sim2_waypoint_tracking.launch"])
+        self.control_paths[key] = pcd.name, route.name, horizontal, vertical
+        self.control_route_hashes[key] = hashlib.sha256(route.read_bytes()).digest()
+        return command + [f"waypoints:={route}", f"xy_speed:={horizontal}", f"z_speed:={vertical}",
+                          f"start_x:={x}", f"start_y:={y}", f"takeoff_altitude:={altitude}"]
+
+    def service(self, name, request=None, timeout=8):
+        env = os.environ if name == "/slam_reloc_check" else self.environment()
+        command = ["rosservice", "call", name, yaml.safe_dump(request or {}, default_flow_style=True)]
+        result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=timeout)
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or f"{name} 调用失败")
+        response = yaml.safe_load(result.stdout) or {}
+        if response.get("success") is False:
+            raise RuntimeError(response.get("message") or f"{name} 被拒绝")
+        return response
+
+    def check_reloc(self):
+        value = bool(self.service("/slam_reloc_check", {"code": True}, timeout=3).get("status"))
+        self.reloc_check_time = time.monotonic()
+        self.reloc = value
+        return value
+
+    def save_map(self, name):
+        if not self.owned("mapping") and not self.active("mapping", self.require_graph()):
+            raise RuntimeError("请先启动建图")
+        destination = self.selected(self.maps, name, ".pcd", existing=False)
+        if destination.exists() or destination.is_symlink():
+            raise RuntimeError("同名 PCD 已存在，请换一个文件名")
+        temp = self.maps / f".sim-save-{uuid.uuid4().hex}.pcd"
+        try:
+            reply = self.service("/save_map", {"save_path": temp.name, "resolution": 0.0}, timeout=120)
+            if not reply.get("status") or not temp.is_file() or temp.stat().st_size <= 0:
+                raise RuntimeError(reply.get("message") or "建图节点未写出 PCD")
+            os.link(temp, destination)
+        finally:
+            temp.unlink(missing_ok=True)
+        self.log(f"保存地图 {destination}")
+        return destination.name
+
+    def record_state(self):
+        return self.service(RECORDER + "/record_transition", {"action": "state",
+                            "expected_revision": "", "request_id": ""})
+
+    def record(self, action):
+        if not self.owned("recorder"):
+            raise RuntimeError("先由本窗口启动录制器")
+        if action in ("save", "clear"):
+            self.record("auto_record_stop")
+        if action == "save":
+            if any(self.owned(key) and paths[1] == self.recorder_path.name
+                   for key, paths in self.control_paths.items()):
+                raise RuntimeError("这条航线正由飞行入口使用。请先结束飞行并关闭该入口")
+            if not self.record_state()["waypoint_count"]:
+                raise RuntimeError("当前没有航点可以保存")
+        if action in ("record", "auto_record_start"):
+            self.require_localized(self.require_graph())
+        result = self.service(RECORDER + "/" + action)
+        self.log(result.get("message", action))
+        if action == "auto_record_start":
+            self.recorder_auto = True
+        elif action == "auto_record_stop":
+            self.recorder_auto = False
+        state = self.record_state()
+        if action == "save":
+            self.recorder_saved_revision = state["revision"]
+        return state["waypoint_count"]
+
+    def require_control(self, owner, graph):
+        if not self.owned(owner) or self.flight_conflicts(graph, owner):
+            raise RuntimeError(f"由本窗口启动 {LABELS[owner]}并等待控制器独占就绪")
+        if "/controller_simulate_node" not in graph.nodes:
+            raise RuntimeError("等待仿真控制器")
+        if graph.velocity_frame != "LOCAL_NED":
+            raise RuntimeError("MAVROS 速度坐标系需为 LOCAL_NED")
+
+    def flight_action(self, owner, action):
+        graph = self.require_graph()
+        self.require_control(owner, graph)
+        if action in ("takeoff", "mission"):
+            if not self.grounded() or self.pose("px4_pose") is None:
+                raise RuntimeError("等待 PX4 新鲜位置和着地上锁反馈")
+            if owner != "manual":
+                map_name, route_name, _, _ = self.control_paths[owner]
+                route = self.selected(self.routes, route_name, ".yaml")
+                if hashlib.sha256(route.read_bytes()).digest() != self.control_route_hashes[owner]:
+                    raise RuntimeError("已选航线在启动后有变化，请先重启该飞行入口")
+                self.require_localized(graph, map_name)
+            elif self.pose(self.manual_source) is None:
+                raise RuntimeError("手动飞行里程计已过期")
+            elif self.manual_source == "map_odom":
+                self.require_localized(graph)
+        if owner == "core":
+            phase = self.core_state(graph)
+            expected = {"mission": "Await", "pause": "Cruise", "resume": "Paused"}[action]
+            if phase is None or phase.data != expected:
+                raise RuntimeError(f"Core 未处于 {expected}")
+            if action == "resume":
+                if not self.offboard():
+                    raise RuntimeError("等待新鲜的 PX4 OFFBOARD 反馈")
+                self.require_localized(graph, self.control_paths[owner][0])
+            name = EVENT + "/" + ("takeoff_command" if action == "mission" else action)
+        elif action in ("takeoff", "land"):
+            if action == "land" and not self.offboard():
+                raise RuntimeError("需要新鲜的 PX4 OFFBOARD 反馈。也可以使用 QGC 降落")
+            name = CONTROLLER + "/" + action
+        else:
+            if not self.offboard():
+                raise RuntimeError("先完成独立起飞，等待 PX4 进入 OFFBOARD")
+            if action == "start":
+                self.require_localized(graph, self.control_paths[owner][0])
+            name = TRACKER + "/" + action
+        if name not in graph.services:
+            raise RuntimeError(f"等待服务 {name}")
+        if owner == "tracker" and action == "land" and TRACKER + "/pause" in graph.services:
+            try:
+                self.service(TRACKER + "/pause", timeout=3)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+                self.log(f"独立跟踪暂停未确认 · {error}")
+        self.service(name, timeout=65 if action == "takeoff" else 10)
+        self.log(f"{LABELS[owner]} · {action} 请求已返回")
+
+    def manual_ready(self):
+        with self.publisher_lock:
+            controller_connected = self.publisher is not None and self.publisher.get_num_connections() == 1
+        return (self.owned("manual") and controller_connected
+                and self.graph.online and self.graph.launcher_subscribed
+                and time.monotonic() - self.graph.checked <= 1.2
+                and self.graph.velocity_frame == "LOCAL_NED"
+                and not self.flight_conflicts(self.graph, "manual")
+                and self.offboard() and self.pose("px4_pose") is not None
+                and self.pose(self.manual_source) is not None
+                and (self.manual_source != "map_odom"
+                     or (self.reloc is True and time.monotonic() - self.reloc_check_time <= 4.0)))
+
+    def publish_velocity(self, velocity):
+        if self.owned("manual"):
+            with self.publisher_lock:
+                if self.publisher is not None:
+                    message = Twist()
+                    message.linear.x, message.linear.y, message.linear.z, message.angular.z = velocity
+                    self.publisher.publish(message)
+
+    def set_manual(self, enabled):
+        self.velocity = (0.0, 0.0, 0.0, 0.0)
+        self.manual_enabled = False
+        self.publish_velocity(self.velocity)
+        if enabled:
+            if not self.manual_ready():
+                raise RuntimeError("等待手动控制器、OFFBOARD 和新鲜里程计，再启用点按控制")
+            self.manual_enabled = True
+
+    def adjust(self, axis, delta, step):
+        if not self.manual_enabled or not self.manual_ready():
+            self.set_manual(False)
+            raise RuntimeError("手动速度已归零，请在反馈恢复后重新启用")
+        limits = (0.5, 0.5, 0.25, math.radians(35.0))
+        values = list(self.velocity)
+        values[axis] = min(limits[axis], max(-limits[axis], values[axis] + delta * step))
+        horizontal = math.hypot(*values[:2])
+        if horizontal > limits[0]:
+            values[0] *= limits[0] / horizontal
+            values[1] *= limits[1] / horizontal
+        self.velocity = tuple(values)
+
+    def manual_tick(self):
+        if not self.manual_enabled:
+            return
+        if not self.manual_ready():
+            self.set_manual(False)
+            self.log("手动速度已归零。PX4、定位或控制器反馈变化，请重新启用")
+            return
+        self.publish_velocity(self.velocity)
+
+    def terminate(self, key):
+        with self.process_lock:
+            process = self.processes.get(key)
+        if process is None:
+            return
+        for sig, timeout in ((signal.SIGINT, 10), (signal.SIGTERM, 3), (signal.SIGKILL, 1)):
+            try:
+                os.killpg(process.pid, sig)
+            except ProcessLookupError:
+                break
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                continue
+            # A roslaunch leader can exit before a remaining process in its group.
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                break
+        with self.process_lock:
+            self.processes.pop(key, None)
+        self.log(f"停止本窗口启动的 {LABELS[key]}")
+
+    def stop(self, key):
+        if not self.owned(key):
+            raise RuntimeError("该进程不是本窗口启动的")
+        graph = self.require_graph()
+        for dependent in DEPENDENTS.get(key, ()):
+            if self.active(dependent, graph):
+                raise RuntimeError(f"请先关闭依赖项 {LABELS[dependent]}")
+        mavros_stopped = self.mavros_ground_stop and not self.active("mavros", graph)
+        if key != "recorder" and (key in CONTROL or self.fcu_seen) and not self.grounded() and not mavros_stopped:
+            raise RuntimeError("等待 PX4 新鲜着地上锁反馈。可先通过 QGC 降落")
+        if key == "recorder":
+            self.record("auto_record_stop")
+            state = self.record_state()
+            if state["revision"] != self.recorder_saved_revision and state["waypoint_count"]:
+                raise RuntimeError("内存中有未保存航点。请先保存，或确认清空")
+        self.terminate(key)
+        if key == "mavros":
+            self.mavros_ground_stop = True
+        if key == "world":
+            self.mavros_ground_stop = False
+            self.fcu_seen = False
+        if key == "localize":
+            self.reloc = None
+
+    def close(self):
+        keys = ("recorder", *CONTROL, "mapping", "localize", "relay", "mavros", "world")
+        if (any(self.owned(key) for key in keys[1:]) and self.fcu_seen and not self.grounded()
+                and not (self.mavros_ground_stop and not self.active("mavros", self.read_graph()))):
+            raise RuntimeError("等待 PX4 新鲜着地上锁反馈后关闭。可使用 QGC 接管并降落")
+        if self.owned("recorder"):
+            self.stop("recorder")
+        # Check the dependencies before stopping MAVROS, which supplies the ground feedback.
+        graph = self.read_graph()
+        for key in keys[1:]:
+            if self.owned(key):
+                for dependent in DEPENDENTS.get(key, ()):
+                    if self.active(dependent, graph) and not self.owned(dependent):
+                        raise RuntimeError(f"{LABELS[dependent]}在窗口外启动，仍依赖 {LABELS[key]}")
+        for key in keys[1:]:
+            if self.owned(key):
+                self.terminate(key)
+        if self.owned("master"):
+            others = self.read_graph().nodes - {"/sim_launcher", "/rosout"}
+            if others:
+                self.log("保留仍有外部节点连接的 ROS master")
+            else:
+                self.terminate("master")
+        self.finished.set()

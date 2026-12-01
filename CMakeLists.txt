@@ -160,8 +160,16 @@ include_directories(
 ## in contrast to setup.py, you can choose the destination
 catkin_install_python(PROGRAMS
   scripts/lidar_transfer.py
+  scripts/metro_sim2_core_bridge.py
+  scripts/sim_launcher_gui.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
+
+install(FILES scripts/sim_launcher_runtime.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
+install(DIRECTORY config launch models worlds DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 
 ## Mark executables for installation
 ## See http://docs.ros.org/melodic/api/catkin/html/howto/format1/building_executables.html

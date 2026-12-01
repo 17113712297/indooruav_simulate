@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 import rospy
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
@@ -20,10 +21,10 @@ def imu_callback(data):
 
 rospy.init_node('fastlio_to_mavros')
 
-rospy.Subscriber("/Odometry", Odometry, fastlio_callback, queue_size=1)
 position_pub = rospy.Publisher("/solo_0/mavros/vision_pose/pose", PoseStamped, queue_size=1)
-
-rospy.Subscriber("/solo_0/mavros/imu/data", Imu, imu_callback, queue_size=10)
 imu_pub = rospy.Publisher("/livox/imu", Imu, queue_size=10)
+
+rospy.Subscriber("/Odometry", Odometry, fastlio_callback, queue_size=1)
+rospy.Subscriber("/solo_0/mavros/imu/data", Imu, imu_callback, queue_size=10)
 
 rospy.spin()
