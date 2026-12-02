@@ -94,6 +94,91 @@ class LauncherTests(unittest.TestCase):
         self.sim.samples["clock"] = Clock(clock=rospy.Time(5)), now - 1
         self.assertIsNone(self.sim.pose("map_odom"))
 
+    def test_core_stage_follows_cruise_and_clears_when_core_leaves_it(self):
+        from std_msgs.msg import String
+
+        graph = RosGraph(publishers={CORE + "/state": ["/indooruav_core"],
+                                     CORE + "/cruise_stage": ["/indooruav_core"]})
+        self.sim.receive(String("Cruise"), "core")
+        self.sim.receive(String("ASCENT"), "core_stage")
+        self.assertEqual(self.sim.core_cruise_stage(graph), "ASCENT")
+        self.sim.receive(String("ROOF_CRUISE"), "core_stage")
+        self.assertEqual(self.sim.core_cruise_stage(graph), "ROOF_CRUISE")
+        self.sim.receive(String("NONE"), "core_stage")
+        self.assertIsNone(self.sim.core_cruise_stage(graph))
+        self.sim.receive(String("DESCENT"), "core_stage")
+        self.assertEqual(self.sim.core_cruise_stage(graph), "DESCENT")
+        self.sim.receive(String("Paused"), "core")
+        self.assertIsNone(self.sim.core_cruise_stage(graph))
+        self.sim.receive(String("Cruise"), "core")
+        self.assertIsNone(self.sim.core_cruise_stage(graph))
+        self.sim.receive(String("DESCENT"), "core_stage")
+        self.assertIsNone(self.sim.core_cruise_stage(RosGraph()))
+
+    def test_world_requires_an_explicit_master_start(self):
+        sim = self.sim
+        sim.read_graph = Mock(return_value=RosGraph())
+        sim.spawn = Mock()
+        sim.ensure_master = Mock()
+        with self.assertRaisesRegex(RuntimeError, "先启动 ROS Master"):
+            sim.start("world")
+        sim.spawn.assert_not_called()
+        sim.ensure_master.assert_not_called()
+        sim.start("master")
+        sim.ensure_master.assert_called_once()
+
+    def test_master_stop_leaves_external_master_and_blocks_running_world(self):
+        self.sim.read_graph = Mock(return_value=RosGraph(online=True))
+        self.sim.terminate = Mock()
+        self.sim.owned.side_effect = lambda key: key == "world"
+        with self.assertRaisesRegex(RuntimeError, "外部 ROS Master"):
+            self.sim.stop("master")
+        self.sim.owned.side_effect = lambda key: key in ("master", "world")
+        with self.assertRaisesRegex(RuntimeError, "Gazebo"):
+            self.sim.stop("master")
+        self.sim.terminate.assert_not_called()
+
+    def test_stale_gazebo_registration_does_not_look_like_external_world(self):
+        self.sim.call_master = Mock(return_value=(
+            [["/clock", ["/gazebo"]]], [], [["/gazebo/get_world_properties", ["/gazebo"]]]))
+        self.sim.world_node_responds = Mock(return_value=False)
+        graph = self.sim.read_graph()
+        self.assertTrue(graph.online)
+        self.assertFalse(self.sim.active("world", graph))
+        self.assertNotIn("/gazebo/get_world_properties", graph.services)
+
+    def test_world_stop_does_not_need_ros_graph_or_stop_master(self):
+        self.sim.owned.side_effect = lambda key: key in ("world", "master")
+        self.sim.read_graph = Mock(return_value=RosGraph())
+        self.sim.terminate = Mock()
+        self.sim.stop("world")
+        self.sim.terminate.assert_called_once_with("world")
+
+    def test_finished_world_leader_still_owns_escaped_child(self):
+        import os
+        import subprocess
+
+        self.sim.owned = Simulator.owned.__get__(self.sim)
+        self.sim.process_lock = threading.Lock()
+        self.sim.world_owner = "metro-world-offline-test-" + str(os.getpid())
+        leader = subprocess.Popen(["/bin/true"], start_new_session=True)
+        leader.wait(timeout=2)
+        env = {**os.environ, "INDOORUAV_SIM_WORLD": self.sim.world_owner}
+        child = subprocess.Popen(["/bin/sleep", "25"], start_new_session=True, env=env)
+        external = subprocess.Popen(["/bin/sleep", "25"], start_new_session=True)
+        self.sim.processes = {"world": leader}
+        try:
+            self.assertTrue(self.sim.active("world", RosGraph()))
+            self.sim.terminate("world")
+            child.wait(timeout=3)
+            self.assertIsNone(external.poll())
+            self.assertFalse(self.sim.active("world", RosGraph()))
+        finally:
+            for process in (child, external):
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=3)
+
     def set_up_shutdown(self, *, own_world=True):
         owned = {"core", "mavros"} | ({"world"} if own_world else set())
         self.sim.process_lock = threading.Lock()
@@ -220,7 +305,7 @@ class LauncherTests(unittest.TestCase):
             route = self.sim.routes / "existing.yaml"
             route.write_text("original", encoding="utf-8")
             (self.sim.maps / "map.pcd").touch()
-            self.sim.ensure_master = Mock(return_value=RosGraph(online=True))
+            self.sim.read_graph = Mock(return_value=RosGraph(online=True))
             self.sim.require_localized = Mock()
             self.sim.spawn = Mock()
             with self.assertRaisesRegex(RuntimeError, "另取文件名"):

@@ -25,6 +25,18 @@ from sim_launcher_runtime import (
 
 
 AVOIDANCE_LABELS = {"关避障": "off", "只悬停": "hover_only", "避障绕行": "stage_avoidance"}
+CORE_STATES = {
+    "Await": "待机",
+    "CheckBeforeTakeOff": "起飞前自检",
+    "TakeOff": "起飞中",
+    "Cruise": "巡航中",
+    "DataCollection": "数据采集",
+    "Paused": "已暂停",
+    "Return": "返航中",
+    "Land": "降落中",
+    "Charge": "充电",
+}
+CRUISE_STAGES = {"ASCENT": "爬升", "ROOF_CRUISE": "车顶巡航", "DESCENT": "下降"}
 
 
 class Launcher:
@@ -60,6 +72,7 @@ class Launcher:
         self.command_status = tk.StringVar()
         self.feedback = tk.StringVar()
         self.record_status = tk.StringVar(value="未启动录制器")
+        self.core_status = tk.StringVar(value="等待 Core 状态")
         self.flight_status = tk.StringVar()
         self.manual_status = tk.StringVar()
         self.pixel_status = tk.StringVar(value="等待二维地图")
@@ -131,10 +144,10 @@ class Launcher:
         services = ttk.Labelframe(page, text="仿真进程", padding=8)
         services.pack(fill="x")
         services.columnconfigure(1, weight=1)
-        for row, key in enumerate(("world", "mavros", "relay", "mapping", "localize")):
+        for row, key in enumerate(("master", "world", "mavros", "relay", "mapping", "localize")):
             self.process_row(services, key, row)
-        ttk.Label(services, text="按顺序启动前三项，再选建图或定位。停止时按相反顺序。").grid(
-            row=5, column=0, columnspan=4, sticky="w", pady=4)
+        ttk.Label(services, text="先启动或连接 ROS Master，再启动仿真、MAVROS 和桥接。").grid(
+            row=6, column=0, columnspan=4, sticky="w", pady=4)
         maps = ttk.Labelframe(page, text="三维地图", padding=8)
         maps.pack(fill="x", pady=10)
         maps.columnconfigure(1, weight=1)
@@ -181,6 +194,10 @@ class Launcher:
         self.canvas.bind("<Configure>", lambda _: self.draw_preview())
 
     def build_mission(self, page):
+        current = ttk.Labelframe(page, text="Core 当前状态", padding=(8, 5))
+        current.pack(fill="x", pady=(0, 5))
+        ttk.Label(current, textvariable=self.core_status, font=("TkDefaultFont", 13, "bold")).pack(anchor="w")
+
         speed = ttk.Labelframe(page, text="巡航速度上限 · 重启控制入口后生效", padding=8)
         speed.pack(fill="x")
         self.field(speed, "水平（m/s）", self.xy_speed, 0, 0)
@@ -380,13 +397,34 @@ class Launcher:
         self.manual(False)
         self.submit("关闭仿真启动器", self.sim.close, lambda _: self.root.destroy())
 
+    def update_core_status(self, graph, core):
+        if core is None:
+            if not graph.online:
+                status = "ROS Master 未连接"
+            elif self.sim.active("core", graph):
+                status = "等待 Core 状态"
+            else:
+                status = "Core 未启动"
+        else:
+            state = core.data
+            status = f"{CORE_STATES.get(state, '未知状态')}（{state}）"
+            if state == "Cruise":
+                stage = self.sim.core_cruise_stage(graph)
+                status += f" · {CRUISE_STAGES.get(stage, '航段未报告')}"
+        self.core_status.set(status)
+
     def update_status(self):
         graph = self.sim.graph
         master = "本窗口启动" if self.sim.owned("master") else "外部 master"
         self.summary.set(f"{self.sim.master} · {master if graph.online else '未连接'}")
         for key, label in self.process_status.items():
-            external = graph.online if key == "master" else self.sim.active(key, graph)
-            label.set("本窗口启动" if self.sim.owned(key) else ("外部运行" if external else "未运行"))
+            if self.sim.owned(key):
+                status = "本窗口启动"
+                if key == "world" and not graph.online:
+                    status += " · ROS 未连接"
+            else:
+                status = "外部运行" if self.sim.active(key, graph) else "未运行"
+            label.set(status)
         px4 = self.sim.sample("state", 3.0, 3.0)
         extended = self.sim.sample("extended", 3.0, 3.0)
         core = self.sim.core_state(graph)
@@ -408,7 +446,8 @@ class Launcher:
             f"/Odometry_global  {position(map_pose)}",
             f"/Odometry  {position(local_pose)}",
         )))
-        flight = [f"Core  {core.data if core else '等待'}", f"跟踪  {tracker.data if tracker else '等待'}"]
+        self.update_core_status(graph, core)
+        flight = [f"跟踪  {tracker.data if tracker else '等待'}"]
         for key in ("core", "tracker"):
             if self.sim.owned(key) and key in self.sim.control_paths:
                 pcd, route, xy, z = self.sim.control_paths[key]

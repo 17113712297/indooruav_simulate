@@ -28,15 +28,15 @@ source devel/setup.bash --extend
 rosrun indooruav_simulate sim_launcher_gui.py
 ```
 
-首次构建或修改代码后运行 `catkin_make`。已有构建时，加载环境后可直接运行启动器。默认 ROS Master 地址为 `http://127.0.0.1:11311`，首次启用仿真组件时可由启动器创建。
+首次构建或修改代码后运行 `catkin_make`。已有构建时，加载环境后可直接运行启动器。默认 ROS Master 地址为 `http://127.0.0.1:11311`。在「环境与地图」可单独启动或停止本窗口管理的 Master，也可以复用已有的 Master。
 
 ## 操控页使用流程
 
-1. 在「环境与地图」依次启动 Gazebo / PX4 SITL、MAVROS 和雷达 / IMU 桥接。需要新地图时启动建图，保存 PCD 到 `indooruav_localize/map3d`。使用现有地图时选择 `metro_sim2.pcd` 并启动定位，等待重定位成功和新鲜的全局里程计。切换建图和定位时先停止当前节点。
+1. 在「环境与地图」先启动 ROS Master，或确认已有 Master 显示「外部运行」，再依次启动 Gazebo / PX4 SITL、MAVROS 和雷达 / IMU 桥接。需要新地图时启动建图，保存 PCD 到 `indooruav_localize/map3d`。使用现有地图时选择 `metro_sim2.pcd` 并启动定位，等待重定位成功和新鲜的全局里程计。切换建图和定位时先停止当前节点。
 2. 在「录制与二维地图」选择已有航线，或创建新的录制。用停留点标记航线起点和终点。需要分阶段避障时，依次点击「标记爬升结束」「标记车顶巡航结束」。自动录制默认每 3 仿真秒记一个穿越点，保存会结束自动录制。录制器保存航线文件，并从 `indooruav_localize/config/localize.yaml` 读取 `map3d_name`。录制时请选择与该配置一致的 PCD。航线 YAML 存在 `indooruav_waypoint/waypoints`，默认为与 `metro_sim2.pcd` 配套的 `fangz1.yaml`。
 3. 手飞时，在「手动飞行」启动控制器，显式起飞后点击「启用点按」。方向按钮累加速度，需要悬停时点击「归零悬停」。使用独立跟踪时，在「任务飞行」启动独立跟踪，起飞后点击「执行 / 继续」，结束后显式降落。
 4. 执行完整巡检时，在「任务飞行」启动 Core，等状态到 `Await` 后点击「开始任务」。Core 依次执行起飞、巡航和降落，在末停留点附近着地。默认水平、升降巡航限速分别为 `0.35 m/s`、`0.20 m/s`，修改后重启相应控制入口。
-5. 确认 PX4 已着地且解除武装后，停止飞行入口和录制器，再依次停止建图或定位、桥接、MAVROS、Gazebo。进程日志和地图坐标变换写入项目的 `outputs/sim_launcher/<会话目录>`。二维地图 PNG 保存到 `indooruav_localize/map2d`，航点像素坐标 `<航线>_pixel.yaml` 保存到 `indooruav_waypoint/waypoints_pixel`。
+5. 确认 PX4 已着地且解除武装后，停止飞行入口和录制器，再依次停止建图或定位、桥接、MAVROS、Gazebo。确认没有其他 ROS 节点连接后，可单独停止本窗口启动的 ROS Master。进程日志和地图坐标变换写入项目的 `outputs/sim_launcher/<会话目录>`。二维地图 PNG 保存到 `indooruav_localize/map2d`，航点像素坐标 `<航线>_pixel.yaml` 保存到 `indooruav_waypoint/waypoints_pixel`。
 
 使用「只悬停」时，航线须包含两个分界点。构建避障节点时使用 `catkin_make -DINDOORUAV_BUILD_SPATIAL=ON -j3 -l3`。下拉设置在下一次启动 Core 时生效。
 

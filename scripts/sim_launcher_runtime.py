@@ -49,7 +49,7 @@ AVOIDANCE_MODES = ("off", "hover_only", "stage_avoidance")
 DEFAULT_AVOIDANCE = ("off", "off", "off")
 FRESH_POSE = 0.5
 LABELS = {
-    "master": "ROS master", "world": "Gazebo / PX4 SITL", "mavros": "MAVROS",
+    "master": "ROS Master", "world": "Gazebo / PX4 SITL", "mavros": "MAVROS",
     "relay": "雷达 / IMU 桥接", "mapping": "建图", "localize": "定位",
     "recorder": "航点录制", "tracker": "独立跟踪", "core": "Core 任务", "manual": "手动控制",
 }
@@ -287,6 +287,7 @@ class Simulator:
         os.environ.pop("ROS_NAMESPACE", None)
         self.env = None
         self.processes = {}
+        self.world_owner = uuid.uuid4().hex
         self.process_lock = threading.Lock()
         self.logs = {}
         self.graph = RosGraph()
@@ -324,10 +325,26 @@ class Simulator:
                 raise RuntimeError(message)
             return value
 
+    def world_node_responds(self, node):
+        try:
+            uri = self.call_master("lookupNode", node)
+            with xmlrpc.client.ServerProxy(uri, transport=MasterTransport()) as server:
+                return server.getPid("/sim_launcher")[0] == 1
+        except (OSError, RuntimeError, ValueError, xmlrpc.client.Error):
+            return False
+
     def read_graph(self):
         try:
             pubs, subs, services = self.call_master("getSystemState")
             nodes = {node for group in (pubs, subs, services) for _, names in group for node in names}
+            if nodes & NODES["world"] and not self.owned("world"):
+                # A forced exit can leave registrations in an otherwise healthy master.
+                dead = {name for name in nodes & NODES["world"] if not self.world_node_responds(name)}
+                nodes -= dead
+                pubs = {topic: [name for name in names if name not in dead] for topic, names in pubs}
+                services = {topic: [name for name in names if name not in dead] for topic, names in services}
+                pubs = {topic: names for topic, names in pubs.items() if names}
+                services = {topic: names for topic, names in services.items() if names}
             def param(name):
                 try:
                     return self.call_master("getParam", name)
@@ -391,6 +408,7 @@ class Simulator:
         specs = (
             ("/clock", Clock, "clock"), ("/Odometry", Odometry, "local_odom"),
             ("/Odometry_global", Odometry, "map_odom"), (CORE + "/state", String, "core"),
+            (CORE + "/cruise_stage", String, "core_stage"),
             (TRACKER + "/status", String, "tracker"), (MAVROS + "/state", State, "state"),
             (MAVROS + "/extended_state", ExtendedState, "extended"),
             (MAVROS + "/local_position/pose", PoseStamped, "px4_pose"), ("/livox/imu", Imu, "imu"),
@@ -411,6 +429,10 @@ class Simulator:
                 self.shutdown_landed = False
                 self.shutdown_land_after = None
                 self.mavros_ground_stop = False
+            if key == "core" and message.data != "Cruise":
+                previous_core = self.samples.get("core")
+                if previous_core is not None and previous_core[0].data == "Cruise":
+                    self.samples.pop("core_stage", None)
             self.samples[key] = message, now
             if key == "state" and message.connected:
                 self.fcu_seen = True
@@ -453,6 +475,16 @@ class Simulator:
         if graph.publishers.get(CORE + "/state"):
             # Core publishes a latched state on transitions, including Await.
             return self.sample("core", None, math.inf)
+        return None
+
+    def core_cruise_stage(self, graph):
+        if not graph.publishers.get(CORE + "/cruise_stage"):
+            return None
+        with self.samples_lock:
+            state = self.samples.get("core")
+            stage = self.samples.get("core_stage")
+            if state and state[0].data == "Cruise" and stage and stage[0].data != "NONE":
+                return stage[0].data
         return None
 
     def pose(self, key):
@@ -511,12 +543,35 @@ class Simulator:
         state = self.sample("state", 3.0, 3.0)
         return state is not None and state.connected and state.armed and state.mode == "OFFBOARD"
 
+    @staticmethod
+    def world_process_identity(process):
+        fields = (process / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        return None if fields[0] in (b"Z", b"X") else fields[19]
+
+    def world_processes(self):
+        marker = f"INDOORUAV_SIM_WORLD={self.world_owner}".encode()
+        for process in Path("/proc").iterdir():
+            if not process.name.isdecimal():
+                continue
+            try:
+                if marker not in (process / "environ").read_bytes().split(b"\0"):
+                    continue
+                identity = self.world_process_identity(process)
+                if identity is not None:
+                    yield process, identity
+            except OSError:
+                continue
+
     def owned(self, key):
         with self.process_lock:
             process = self.processes.get(key)
-            return process is not None and process.poll() is None
+        if process is None:
+            return False
+        return process.poll() is None or (key == "world" and next(self.world_processes(), None) is not None)
 
     def active(self, key, graph):
+        if key == "master":
+            return self.owned(key) or graph.online
         if key == "manual" and (NODES["tracker"] | NODES["core"]) & graph.nodes:
             return self.owned(key)
         if key == "tracker" and NODES["core"] & graph.nodes:
@@ -531,7 +586,9 @@ class Simulator:
         return self.env
 
     def spawn(self, key, command):
-        env = self.environment()
+        env = {**os.environ, "PYTHONUNBUFFERED": "1"} if key == "master" else self.environment()
+        if key == "world":
+            env = {**env, "INDOORUAV_SIM_WORLD": self.world_owner}
         if self.owned(key):
             raise RuntimeError(f"{LABELS[key]}已经由本窗口启动")
         with tempfile.NamedTemporaryFile(prefix=f"{key}-", suffix=".log", dir=self.output, delete=False) as log:
@@ -617,7 +674,12 @@ class Simulator:
 
     def start(self, key, *, map_name="", route_name="", xy="0.35", z="0.20", interval="3",
               avoidance_modes=DEFAULT_AVOIDANCE):
-        graph = self.ensure_master()
+        if key == "master":
+            self.ensure_master()
+            return
+        graph = self.read_graph()
+        if not graph.online:
+            raise RuntimeError("请先启动 ROS Master")
         if self.active(key, graph):
             raise RuntimeError(f"{LABELS[key]}已经运行，现有进程继续保留")
         if key == "world":
@@ -669,12 +731,20 @@ class Simulator:
         if key == "core":
             with self.samples_lock:
                 self.samples.pop("core", None)
+                self.samples.pop("core_stage", None)
         if key in ("world", "mavros"):
             with self.samples_lock:
                 self.shutdown_landed = False
                 self.shutdown_land_after = None
                 self.samples.pop("state", None)
                 self.samples.pop("extended", None)
+        if command[0] == "roslaunch":
+            try:
+                run_id = self.call_master("getParam", "/run_id")
+            except RuntimeError:
+                # A standalone rosmaster has no run ID until its first launch.
+                run_id = str(uuid.uuid4())
+            command[1:1] = ["--wait", "--run_id", run_id]
         self.spawn(key, command)
         if key == "recorder":
             required = {RECORDER + "/" + action for action in
@@ -913,33 +983,75 @@ class Simulator:
             return
         self.publish_velocity(self.velocity)
 
+    def terminate_world(self, process):
+        # roslaunch puts Gazebo's nodes in their own sessions. Follow the marker
+        # inherited at exec even if those processes outlive the roslaunch leader.
+        if process.poll() is None:
+            process.send_signal(signal.SIGINT)
+            self.wait_for_world(process, 10)
+        for sig, timeout in ((signal.SIGTERM, 3), (signal.SIGKILL, 2)):
+            remaining = list(self.world_processes())
+            if not remaining:
+                break
+            for child, identity in remaining:
+                try:
+                    if self.world_process_identity(child) == identity:
+                        os.kill(int(child.name), sig)
+                except ProcessLookupError:
+                    continue
+                except FileNotFoundError:
+                    continue
+            self.wait_for_world(process, timeout)
+        if process.poll() is None or next(self.world_processes(), None) is not None:
+            raise RuntimeError("仍有本窗口启动的 Gazebo/PX4 进程未退出，请重试停止")
+
+    def wait_for_world(self, process, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if process.poll() is not None and next(self.world_processes(), None) is None:
+                return
+            time.sleep(0.1)
+
     def terminate(self, key):
         with self.process_lock:
             process = self.processes.get(key)
         if process is None:
             return
-        for sig, timeout in ((signal.SIGINT, 10), (signal.SIGTERM, 3), (signal.SIGKILL, 1)):
-            try:
-                os.killpg(process.pid, sig)
-            except ProcessLookupError:
-                break
-            try:
-                process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                continue
-            # A roslaunch leader can exit before a remaining process in its group.
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
-                break
+        if key == "world":
+            self.terminate_world(process)
+        else:
+            for sig, timeout in ((signal.SIGINT, 10), (signal.SIGTERM, 3), (signal.SIGKILL, 1)):
+                try:
+                    os.killpg(process.pid, sig)
+                except ProcessLookupError:
+                    break
+                try:
+                    process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    continue
+                # A roslaunch leader can exit before a remaining process in its group.
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    break
         with self.process_lock:
             self.processes.pop(key, None)
         self.log(f"停止本窗口启动的 {LABELS[key]}")
 
     def stop(self, key):
         if not self.owned(key):
+            if key == "master" and self.read_graph().online:
+                raise RuntimeError("外部 ROS Master 由原终端管理")
             raise RuntimeError("该进程不是本窗口启动的")
-        graph = self.require_graph()
+        if key == "master":
+            for dependent in LABELS:
+                if dependent != "master" and self.owned(dependent):
+                    raise RuntimeError(f"请先停止 {LABELS[dependent]}")
+            if self.read_graph().nodes - {"/sim_launcher", "/rosout"}:
+                raise RuntimeError("仍有其他 ROS 节点连接，请先关闭这些节点")
+            self.terminate(key)
+            return
+        graph = self.read_graph() if key == "world" else self.require_graph()
         for dependent in DEPENDENTS.get(key, ()):
             if self.active(dependent, graph):
                 raise RuntimeError(f"请先关闭依赖项 {LABELS[dependent]}")
