@@ -44,7 +44,13 @@ rosrun indooruav_simulate sim_launcher_gui.py
 
 「任务飞行」从 `indooruav_avoidance/config/spatial_observation.yaml` 读取航段模式、前向和侧向余量、障碍观察距离及记忆确认帧数。启动 Core 使用界面的当前值，并保留仿真专用的雷达来源、外参、超时和停车预算。点击「保存到避障配置」会写回共用 YAML，供后续仿真和实机读取。
 
-使用「只悬停」时，航线须包含两个分界点。仿真点云会等到原始采样时刻的定位 TF 可用再进入避障检测。仿真避障对定位 TF 和航线里程计的微小四元数偏差做归一化，保留原始采样时间戳。仿真单帧处理预算为 0.65 秒。过期点云会丢弃，断流仍会触发 Core 保护暂停。构建避障节点时使用 `catkin_make -DINDOORUAV_BUILD_SPATIAL=ON -j3 -l3`。下拉设置在下一次启动 Core 时生效。
+使用「只悬停」时，航线须包含两个分界点。仿真点云会等到原始采样时刻的定位 TF 可用再进入避障检测。仿真避障对定位 TF 和航线里程计的微小四元数偏差做归一化，保留原始采样时间戳。仿真单帧处理预算为 0.65 秒。过期点云会丢弃，断流仍会触发 Core 保护暂停。下拉设置在下一次启动 Core 时生效。
+
+启用「只悬停」前，从 `catkin_ws` 使用优化构建重编译避障目标。Gazebo 高负载下，未优化构建可能在首帧观测处理完成前触发保护暂停。
+
+```bash
+catkin_make -DINDOORUAV_BUILD_SPATIAL=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo -j3 -l3 spatial_observation_node
+```
 
 ## 离线回归
 
@@ -277,6 +283,8 @@ touch ~/catkin_ws/src/livox_ros_driver2/CATKIN_IGNORE
 > ⚠️ 必须使用 `./build.sh ROS1` 编译，不可使用 `catkin_make`。
 
 #### 3. livox_laser_simulation（Mid-360 Gazebo 插件）
+
+地铁模型使用 [随模型提供的插件](models/mid360/liblivox_laser_simulation.so)。射线跳过同一架 Solo 无人机的机身、旋翼和挂载物碰撞体，继续查找场景目标。重新构建该插件时，先在匹配的 Livox 仿真插件源码副本中应用 [同机回波补丁](models/mid360/ignore_self_returns.patch)，再构建并替换此处的插件。重启 Gazebo 后生效。
 
 ```bash
 cd ~/catkin_ws/src

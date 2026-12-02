@@ -1,0 +1,46 @@
+--- a/src/livox_ode_multiray_shape.cpp
++++ b/src/livox_ode_multiray_shape.cpp
+@@ -10,6 +10,7 @@
+ #include <gazebo/physics/ode/ODELink.hh>
+ #include <gazebo/physics/ode/ODECollision.hh>
+ #include <gazebo/physics/ode/ODEPhysics.hh>
++#include <gazebo/physics/Model.hh>
+ #include <gazebo/physics/ode/ODERayShape.hh>
+ #include <gazebo/physics/ode/ODEMultiRayShape.hh>
+ #include "livox_laser_simulation/livox_ode_multiray_shape.h"
+@@ -18,6 +19,22 @@
+ using namespace physics;
+ 
+ //////////////////////////////////////////////////
++namespace
++{
++BasePtr TopLevelModel(const Collision &collision)
++{
++    BasePtr model = collision.GetModel();
++    while (model)
++    {
++        const auto parent = model->GetParent();
++        if (!parent || !parent->HasType(Base::MODEL))
++            break;
++        model = parent;
++    }
++    return model;
++}
++}
++
+ LivoxOdeMultiRayShape::LivoxOdeMultiRayShape(CollisionPtr _parent)
+     : MultiRayShape(_parent)
+ {
+@@ -146,6 +163,12 @@
+ 
+             if (n > 0)
+             {
++                // The MID360 is a nested model on the Solo. Ignore collisions
++                // with its own vehicle while keeping intersections with other models.
++                const auto sensor_model = TopLevelModel(*rayCollision);
++                if (sensor_model && sensor_model == TopLevelModel(*hitCollision))
++                    return;
++
+                 RayShapePtr shape = boost::static_pointer_cast<RayShape>(
+                     rayCollision->GetShape());
+                 if (contact.depth < shape->GetLength())
