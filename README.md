@@ -32,8 +32,8 @@ rosrun indooruav_simulate sim_launcher_gui.py
 
 ## 操控页使用流程
 
-1. 在「环境与地图」先启动 ROS Master，或确认已有 Master 显示「外部运行」，再依次启动 Gazebo / PX4 SITL、MAVROS 和雷达 / IMU 桥接。需要新地图时启动建图，保存 PCD 到 `indooruav_localize/map3d`。使用现有地图时选择 `metro_sim2.pcd` 并启动定位，等待重定位成功和新鲜的全局里程计。切换建图和定位时先停止当前节点。
-2. 在「录制与二维地图」选择已有航线，或创建新的录制。用停留点标记航线起点和终点。需要分阶段避障时，依次点击「标记爬升结束」「标记车顶巡航结束」。自动录制默认每 3 仿真秒记一个穿越点，保存会结束自动录制。录制器保存航线文件，并从 `indooruav_localize/config/localize.yaml` 读取 `map3d_name`。录制时请选择与该配置一致的 PCD。航线 YAML 存在 `indooruav_waypoint/waypoints`，默认为与 `metro_sim2.pcd` 配套的 `fangz1.yaml`。
+1. 在「环境与地图」先启动 ROS Master，或确认已有 Master 显示「外部运行」，再依次启动 Gazebo / PX4 SITL、MAVROS 和雷达 / IMU 桥接。需要新地图时启动建图，保存 PCD 到 `indooruav_localize/map3d`。使用现有地图时选择 `metro_sim2.pcd` 并启动定位。上位机会把所选文件名写入共用的 `indooruav_localize/config/localize.yaml` 的 `localizer.auto_reloc.pcd_name`。等待重定位成功和新鲜的全局里程计。实机使用同一份 YAML 时，下次启动也会读取写入的地图。切换建图和定位时先停止当前节点。
+2. 在「录制与二维地图」选择已有航线，或创建新的录制。用停留点标记航线起点和终点。需要分阶段避障时，依次点击「标记爬升结束」「标记车顶巡航结束」。自动录制默认每 3 仿真秒记一个穿越点，保存会结束自动录制。录制器把定位 YAML 中的地图名写为航线的 `map3d_name`。航线 YAML 存在 `indooruav_waypoint/waypoints`，默认为与 `metro_sim2.pcd` 配套的 `fangz1.yaml`。
 3. 手飞时，在「手动飞行」启动控制器，显式起飞后点击「启用点按」。方向按钮累加速度，需要悬停时点击「归零悬停」。使用独立跟踪时，在「任务飞行」启动独立跟踪，起飞后点击「执行 / 继续」，结束后显式降落。
 4. 执行完整巡检时，在「任务飞行」启动 Core，等状态到 `Await` 后点击「开始任务」。Core 依次执行起飞、巡航和降落，在末停留点附近着地。默认水平、升降巡航限速分别为 `0.35 m/s`、`0.20 m/s`，修改后重启相应控制入口。
 5. 确认 PX4 已着地且解除武装后，停止飞行入口和录制器，再依次停止建图或定位、桥接、MAVROS、Gazebo。确认没有其他 ROS 节点连接后，可单独停止本窗口启动的 ROS Master。进程日志和地图坐标变换写入项目的 `outputs/sim_launcher/<会话目录>`。二维地图 PNG 保存到 `indooruav_localize/map2d`，航点像素坐标 `<航线>_pixel.yaml` 保存到 `indooruav_waypoint/waypoints_pixel`。
@@ -58,11 +58,13 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B -m unittest discover -s src/indoor
 
 在每个终端加载「快速开始」中的 ROS 环境，并按本机 PX4 安装配置 Gazebo 环境。在同一个 ROS master 下依次启动，分别保留这些终端。若独立航点测试仍在运行，先确认 PX4 已在地面并上锁，再关闭其 `metro_sim2_waypoint_tracking.launch`。两种入口共用跟踪器和控制器的节点名称。默认航线 `fangz1.yaml` 在 `map` 坐标下的首停留点为 `(0.106, 0.060, 2.274) m`。命令行的默认起点和起飞高度取这个点。
 
+命令行启动定位前，在 `indooruav_localize/config/localize.yaml` 将 `localizer.auto_reloc.pcd_name` 设为 `metro_sim2.pcd`。
+
 ```bash
 roslaunch indooruav_simulate msg_MID360.launch world:="$(rospack find indooruav_simulate)/worlds/metro_inspection_simple.world"
 roslaunch indooruav_simulate px4.launch velocity_frame:=LOCAL_NED
 rosrun indooruav_simulate lidar_transfer.py
-roslaunch indooruav_localize localize.launch pcd_name:=metro_sim2.pcd
+roslaunch indooruav_localize localize.launch
 roslaunch indooruav_simulate metro_sim2_core.launch
 ```
 

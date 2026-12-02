@@ -4,6 +4,7 @@ import dataclasses
 import fcntl
 import hashlib
 import ipaddress
+import json
 import logging
 import math
 import os
@@ -162,6 +163,51 @@ def save_cruise_speeds(path, xy, z):
         try:
             yaml.safe_dump({"xy": speeds[0], "z": speeds[1]}, file, sort_keys=False)
             file.flush()
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def save_localization_map(path, name):
+    path = path.resolve(strict=True)
+    original = path.read_bytes()
+    text = original.decode("utf-8")
+    keys = ("localizer", "auto_reloc", "pcd_name")
+    try:
+        document = yaml.safe_load(text)
+        node = yaml.compose(text, Loader=yaml.SafeLoader)
+        for key in keys:
+            if not isinstance(node, yaml.nodes.MappingNode):
+                raise ValueError(f"定位配置缺少字段 {key} · {path}")
+            children = [value for label, value in node.value if label.value == key]
+            if len(children) != 1:
+                raise ValueError(f"定位配置需要唯一字段 {key} · {path}")
+            node = children[0]
+        if (not isinstance(node, yaml.nodes.ScalarNode)
+                or node.tag != "tag:yaml.org,2002:str"
+                or node.start_mark.line != node.end_mark.line):
+            raise ValueError(f"定位配置的 pcd_name 需要单行字符串 · {path}")
+        if node.value == name:
+            return
+
+        start, end = node.start_mark.index, node.end_mark.index
+        updated = text[:start] + json.dumps(name, ensure_ascii=False) + text[end:]
+        localizer = document["localizer"]
+        auto_reloc = localizer["auto_reloc"]
+        expected = {**document, "localizer": {**localizer, "auto_reloc": {**auto_reloc, "pcd_name": name}}}
+        if yaml.safe_load(updated) != expected:
+            raise ValueError(f"无法仅更新定位地图，请检查 YAML 引用 · {path}")
+    except yaml.YAMLError as error:
+        raise ValueError(f"无法解析定位配置 {path} · {error}") from None
+
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(updated.encode("utf-8"))
+            stream.flush()
+            shutil.copymode(path, pending)
+            if path.read_bytes() != original:
+                raise RuntimeError(f"定位配置已变化，请重新启动定位 · {path}")
             pending.replace(path)
         finally:
             pending.unlink(missing_ok=True)
@@ -834,7 +880,7 @@ class Simulator:
             command = ["roslaunch", "indooruav_localize", key + ".launch"]
             if key == "localize":
                 pcd = self.selected(self.maps, map_name, ".pcd")
-                command.append(f"pcd_name:={pcd.name}")
+                save_localization_map(self.paths["localize"] / "config/localize.yaml", pcd.name)
                 self.reloc = None
         elif key == "recorder":
             pcd = self.selected(self.maps, map_name, ".pcd")

@@ -344,6 +344,47 @@ class LauncherTests(unittest.TestCase):
                     self.sim.close()
         self.sim.terminate.assert_not_called()
 
+    def test_localize_start_persists_selected_map_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            localize = Path(directory)
+            self.sim.paths = {"localize": localize}
+            self.sim.maps = localize / "map3d"
+            self.sim.maps.mkdir()
+            chosen = "新图 #1.pcd"
+            (self.sim.maps / chosen).touch()
+            config = localize / "config/localize.yaml"
+            config.parent.mkdir()
+            before = (
+                '# 实机定位配置\r\n'
+                'localizer:\r\n'
+                '  auto_reloc:\r\n'
+                '    pcd_name: "old.pcd"  # 定位用地图\r\n'
+                '    x: 2.5\r\n'
+                '    yaw: 0.3\r\n'
+                'other:\r\n'
+                '  pcd_name: "old.pcd"\r\n'
+            ).encode()
+            config.write_bytes(before)
+            self.sim.read_graph = Mock(return_value=RosGraph(online=True))
+            self.sim.require_relay = Mock()
+            self.sim.call_master = Mock(return_value="test-run-id")
+
+            def spawn(key, command):
+                self.assertEqual(key, "localize")
+                saved = config.read_bytes()
+                self.assertEqual(yaml.safe_load(saved)["localizer"]["auto_reloc"]["pcd_name"], chosen)
+                self.assertEqual(saved, before.replace(b'"old.pcd"', f'"{chosen}"'.encode(), 1))
+                self.assertEqual(command, ["roslaunch", "--wait", "--run_id", "test-run-id",
+                                           "indooruav_localize", "localize.launch"])
+
+            self.sim.spawn = Mock(side_effect=spawn)
+            self.sim.start("localize", map_name=chosen)
+            self.sim.spawn.assert_called_once()
+            with self.assertRaisesRegex(ValueError, "找不到文件"):
+                self.sim.start("localize", map_name="missing.pcd")
+            self.sim.spawn.assert_called_once()
+            self.assertEqual(yaml.safe_load(config.read_bytes())["localizer"]["auto_reloc"]["pcd_name"], chosen)
+
     def test_map_save_checks_basename_and_preserves_existing(self):
         with tempfile.TemporaryDirectory() as directory:
             self.sim.maps = Path(directory)
