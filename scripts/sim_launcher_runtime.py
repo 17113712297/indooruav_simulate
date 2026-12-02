@@ -307,6 +307,8 @@ class Simulator:
         self.reloc_check_time = 0.0
         self.fcu_seen = False
         self.mavros_ground_stop = False
+        self.shutdown_landed = False
+        self.shutdown_land_after = None
         self.control_paths = {}
         self.control_route_hashes = {}
         self.last_reports = {}
@@ -383,6 +385,8 @@ class Simulator:
             self.subscribers.clear()
             with self.samples_lock:
                 self.samples.clear()
+                self.shutdown_landed = False
+                self.shutdown_land_after = None
             self.log("ROS 反馈注册已丢失，正在重新订阅并等待新数据")
         specs = (
             ("/clock", Clock, "clock"), ("/Odometry", Odometry, "local_odom"),
@@ -400,26 +404,49 @@ class Simulator:
 
     def receive(self, message, key):
         with self.samples_lock:
-            self.samples[key] = message, time.monotonic()
+            now = time.monotonic()
+            previous_clock = self.samples.get("clock")
+            if key == "clock" and previous_clock is not None and message.clock < previous_clock[0].clock:
+                self.samples.clear()
+                self.shutdown_landed = False
+                self.shutdown_land_after = None
+                self.mavros_ground_stop = False
+            self.samples[key] = message, now
             if key == "state" and message.connected:
                 self.fcu_seen = True
                 self.mavros_ground_stop = False
+            if ((key == "state" and message.connected and (message.armed or message.mode == "OFFBOARD"))
+                    or (key == "extended" and message.landed_state in (
+                        ExtendedState.LANDED_STATE_IN_AIR, ExtendedState.LANDED_STATE_TAKEOFF,
+                        ExtendedState.LANDED_STATE_LANDING))):
+                self.shutdown_landed = False
+                self.shutdown_land_after = now
+            elif (key in ("clock", "state", "extended") and self.shutdown_land_after is not None
+                    and not self.shutdown_landed and all(
+                        sample[1] > self.shutdown_land_after for sample in (
+                            self.samples.get("state", (None, 0)), self.samples.get("extended", (None, 0))))):
+                errors, _ = self._ground_feedback_locked(now)
+                self.shutdown_landed = not errors
+
+    def _sample_locked(self, key, now, stamp_age, receipt_age):
+        item = self.samples.get(key)
+        if item is None:
+            return None, "未收到消息"
+        message, received = item
+        if now - received > receipt_age:
+            return None, "消息超时"
+        if stamp_age is not None:
+            clock, reason = self._sample_locked("clock", now, None, FRESH_POSE)
+            if clock is None:
+                return None, f"/clock {reason}"
+            stamp = message.header.stamp
+            if stamp.is_zero() or not -0.05 <= (clock.clock - stamp).to_sec() <= stamp_age:
+                return None, "消息时间戳与仿真时钟不一致"
+        return message, ""
 
     def sample(self, key, stamp_age=None, receipt_age=FRESH_POSE):
         with self.samples_lock:
-            item = self.samples.get(key)
-            clock = self.samples.get("clock")
-        now = time.monotonic()
-        if item is None or now - item[1] > receipt_age:
-            return None
-        message = item[0]
-        if stamp_age is not None:
-            if clock is None or now - clock[1] > FRESH_POSE:
-                return None
-            stamp = message.header.stamp
-            if stamp.is_zero() or not -0.05 <= (clock[0].clock - stamp).to_sec() <= stamp_age:
-                return None
-        return message
+            return self._sample_locked(key, time.monotonic(), stamp_age, receipt_age)[0]
 
     def core_state(self, graph=None):
         graph = graph if graph is not None else self.graph
@@ -440,12 +467,45 @@ class Simulator:
             pose = message.pose
         return pose if valid_pose(pose) else None
 
+    def _ground_feedback_locked(self, now):
+        errors = []
+        _, clock_error = self._sample_locked("clock", now, None, FRESH_POSE)
+        if clock_error:
+            errors.append(f"/clock {clock_error}")
+        state, state_error = self._sample_locked("state", now, 3.0, 3.0)
+        extended, extended_error = self._sample_locked("extended", now, 3.0, 3.0)
+        state_conflict = state is not None and state.connected and (state.armed or not state.mode or state.mode == "OFFBOARD")
+        extended_conflict = extended is not None and extended.landed_state != ExtendedState.LANDED_STATE_ON_GROUND
+        if state_error:
+            errors.append(f"MAVROS state {state_error}")
+        elif not state.connected:
+            errors.append("MAVROS state 飞控已断开")
+        elif state_conflict:
+            errors.append(f"MAVROS state 模式={state.mode or '未知'}，armed={str(state.armed).lower()}")
+        if extended_error:
+            errors.append(f"MAVROS extended_state {extended_error}")
+        elif extended_conflict:
+            errors.append(f"MAVROS extended_state landed_state={extended.landed_state}（着地为 1）")
+        return errors, state_conflict or extended_conflict
+
     def grounded(self):
-        state = self.sample("state", 3.0, 3.0)
-        extended = self.sample("extended", 3.0, 3.0)
-        return (state is not None and state.connected and not state.armed and bool(state.mode)
-                and state.mode != "OFFBOARD" and extended is not None
-                and extended.landed_state == ExtendedState.LANDED_STATE_ON_GROUND)
+        with self.samples_lock:
+            errors, _ = self._ground_feedback_locked(time.monotonic())
+        return not errors
+
+    def require_grounded_for_shutdown(self, graph):
+        with self.samples_lock:
+            errors, conflict = self._ground_feedback_locked(time.monotonic())
+            confirmed_landing = self.shutdown_landed
+        if not errors or (self.mavros_ground_stop and not self.active("mavros", graph)):
+            return
+        with self.process_lock:
+            managed = set(self.processes)
+        if confirmed_landing and not conflict and all(
+                self.owned(key) or (key in managed and not self.active(key, graph)) for key in ("world", "mavros")):
+            self.log("当前仿真已确认落地上锁，使用本次确认结果关闭")
+            return
+        raise RuntimeError("无法关闭仿真：" + "；".join(errors))
 
     def offboard(self):
         state = self.sample("state", 3.0, 3.0)
@@ -609,6 +669,12 @@ class Simulator:
         if key == "core":
             with self.samples_lock:
                 self.samples.pop("core", None)
+        if key in ("world", "mavros"):
+            with self.samples_lock:
+                self.shutdown_landed = False
+                self.shutdown_land_after = None
+                self.samples.pop("state", None)
+                self.samples.pop("extended", None)
         self.spawn(key, command)
         if key == "recorder":
             required = {RECORDER + "/" + action for action in
@@ -788,6 +854,10 @@ class Simulator:
                 self.service(TRACKER + "/pause", timeout=3)
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
                 self.log(f"独立跟踪暂停未确认 · {error}")
+        if action in ("takeoff", "mission"):
+            with self.samples_lock:
+                self.shutdown_landed = False
+                self.shutdown_land_after = None
         self.service(name, timeout=65 if action == "takeoff" else 10)
         self.log(f"{LABELS[owner]} · {action} 请求已返回")
 
@@ -873,9 +943,8 @@ class Simulator:
         for dependent in DEPENDENTS.get(key, ()):
             if self.active(dependent, graph):
                 raise RuntimeError(f"请先关闭依赖项 {LABELS[dependent]}")
-        mavros_stopped = self.mavros_ground_stop and not self.active("mavros", graph)
-        if key != "recorder" and (key in CONTROL or self.fcu_seen) and not self.grounded() and not mavros_stopped:
-            raise RuntimeError("等待 PX4 新鲜着地上锁反馈。可先通过 QGC 降落")
+        if key != "recorder" and (key in CONTROL or self.fcu_seen):
+            self.require_grounded_for_shutdown(graph)
         if key == "recorder":
             self.record("auto_record_stop")
             if self.recorder_dirty:
@@ -884,20 +953,22 @@ class Simulator:
         if key == "mavros":
             self.mavros_ground_stop = True
         if key == "world":
-            self.mavros_ground_stop = False
-            self.fcu_seen = False
+            with self.samples_lock:
+                self.mavros_ground_stop = False
+                self.fcu_seen = False
+                self.shutdown_landed = False
+                self.shutdown_land_after = None
         if key == "localize":
             self.reloc = None
 
     def close(self):
         keys = ("recorder", *CONTROL, "mapping", "localize", "relay", "mavros", "world")
-        if (any(self.owned(key) for key in keys[1:]) and self.fcu_seen and not self.grounded()
-                and not (self.mavros_ground_stop and not self.active("mavros", self.read_graph()))):
-            raise RuntimeError("等待 PX4 新鲜着地上锁反馈后关闭。可使用 QGC 接管并降落")
+        graph = self.read_graph()
+        if any(self.owned(key) for key in keys[1:]) and self.fcu_seen:
+            self.require_grounded_for_shutdown(graph)
         if self.owned("recorder"):
             self.stop("recorder")
         # Check the dependencies before stopping MAVROS, which supplies the ground feedback.
-        graph = self.read_graph()
         for key in keys[1:]:
             if self.owned(key):
                 for dependent in DEPENDENTS.get(key, ()):

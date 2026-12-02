@@ -31,13 +31,12 @@
     <!-- Match the fixed LiDAR extrinsic in the metro LIO configuration. -->
     <node pkg="tf2_ros" type="static_transform_publisher" name="metro_sim2_livox_tf"
           args="-0.011 -0.02329 0.04412 0 0 0 1 body livox"/>
-    <group>
-      <remap from="/livox/lidar" to="/metro_sim2/avoidance/livox"/>
-      <include file="$(find indooruav_avoidance)/launch/livox_observation.launch">
-        <arg name="expected_sensor_frame" value="livox"/>
-        <arg name="source_ros_clock" value="true"/>
-      </include>
-    </group>
+    <node pkg="indooruav_simulate" type="metro_sim2_livox_observation.py" name="livox_observation" output="screen">
+      <rosparam command="load" file="$(find indooruav_avoidance)/config/livox_observation.yaml"/>
+      <param name="source_topic" value="/metro_sim2/avoidance/livox"/>
+      <param name="expected_sensor_frame" value="livox"/>
+      <param name="source_ros_clock" value="true" type="bool"/>
+    </node>
     <include file="$(find indooruav_avoidance)/launch/forward_obstacle_pause.launch">
       <arg name="config" value="$(arg forward_obstacle_pause_config)"/>
       <arg name="required" value="false"/>

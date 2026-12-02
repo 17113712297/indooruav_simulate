@@ -14,6 +14,7 @@ from xml.etree import ElementTree
 import rospy
 import yaml
 from geometry_msgs.msg import Point
+from mavros_msgs.msg import ExtendedState, State
 from nav_msgs.msg import Odometry
 from rosgraph_msgs.msg import Clock
 
@@ -30,6 +31,9 @@ class LauncherTests(unittest.TestCase):
         self.sim.log = Mock()
         self.sim.samples = {}
         self.sim.mavros_ground_stop = False
+        self.sim.shutdown_landed = False
+        self.sim.shutdown_land_after = None
+        self.sim.fcu_seen = False
         self.sim.samples_lock = threading.Lock()
         self.sim.publisher_lock = threading.Lock()
 
@@ -89,6 +93,64 @@ class LauncherTests(unittest.TestCase):
         self.assertIsNone(self.sim.pose("map_odom"))
         self.sim.samples["clock"] = Clock(clock=rospy.Time(5)), now - 1
         self.assertIsNone(self.sim.pose("map_odom"))
+
+    def set_up_shutdown(self, *, own_world=True):
+        owned = {"core", "mavros"} | ({"world"} if own_world else set())
+        self.sim.process_lock = threading.Lock()
+        self.sim.processes = {}
+        self.sim.owned.side_effect = owned.__contains__
+        self.sim.read_graph = self.sim.require_graph = Mock(return_value=RosGraph(online=True))
+        self.sim.terminate = Mock()
+        self.sim.finished = threading.Event()
+
+    def publish_landing(self):
+        stamp = rospy.Time(50)
+        airborne = State(connected=True, armed=True, mode="OFFBOARD")
+        airborne.header.stamp = stamp
+        self.sim.receive(Clock(stamp), "clock")
+        self.sim.receive(airborne, "state")
+        ground = State(connected=True, armed=False, mode="AUTO.LAND")
+        ground.header.stamp = stamp
+        extended = ExtendedState(landed_state=ExtendedState.LANDED_STATE_ON_GROUND)
+        extended.header.stamp = stamp
+        self.sim.receive(ground, "state")
+        self.sim.receive(extended, "extended")
+
+    def age_ground_feedback(self):
+        now = time.monotonic()
+        for key in ("clock", "state", "extended"):
+            if key in self.sim.samples:
+                self.sim.samples[key] = self.sim.samples[key][0], now - 5.0
+
+    def test_can_close_owned_simulation_after_confirmed_landing_feedback_expires(self):
+        self.set_up_shutdown()
+        self.publish_landing()
+        self.age_ground_feedback()
+        self.assertFalse(self.sim.grounded())
+        self.sim.stop("core")
+        self.sim.terminate.assert_called_once_with("core")
+        self.sim.close()
+        self.assertTrue(self.sim.finished.is_set())
+
+    def test_cannot_close_with_only_stale_or_external_landing_feedback(self):
+        self.set_up_shutdown(own_world=False)
+        self.publish_landing()
+        self.age_ground_feedback()
+        with self.assertRaisesRegex(RuntimeError, "/clock.*extended_state"):
+            self.sim.close()
+        self.sim.terminate.assert_not_called()
+
+    def test_rearm_and_clock_rollback_revoke_prior_landing_confirmation(self):
+        self.set_up_shutdown()
+        for event, key in ((State(connected=True, armed=True, mode="OFFBOARD"), "state"),
+                           (Clock(rospy.Time(1)), "clock")):
+            with self.subTest(key=key):
+                self.publish_landing()
+                self.sim.receive(event, key)
+                self.age_ground_feedback()
+                with self.assertRaises(RuntimeError):
+                    self.sim.close()
+        self.sim.terminate.assert_not_called()
 
     def test_map_save_checks_basename_and_preserves_existing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -362,6 +424,49 @@ class MetroLivoxScanTests(unittest.TestCase):
         self.assertEqual(scan.header.frame_id, "livox")
         self.assertEqual(scan.timebase, stamp.to_nsec())
         self.assertEqual([(point.x, point.offset_time) for point in scan.points], [(1.0, 0), (-2.0, 0)])
+
+
+class MetroLivoxStatusTests(unittest.TestCase):
+    @staticmethod
+    def diagnostic(stamp, scan_stamp, result="accepted", stream="receiving"):
+        from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+        from std_msgs.msg import Header
+
+        values = [KeyValue("source_stamp_ns", str(scan_stamp)), KeyValue("sample_result", result),
+                  KeyValue("stream_state", stream)]
+        return DiagnosticArray(header=Header(stamp=rospy.Time(stamp)),
+                               status=[DiagnosticStatus(level=1, values=values)])
+
+    def test_newest_accepted_scan_in_one_tick_keeps_its_original_times(self):
+        from metro_sim2_livox_observation import TickStatusPublisher
+
+        received = []
+        output = TickStatusPublisher(SimpleNamespace(publish=received.append))
+        output.publish(self.diagnostic(10, 9100))
+        output.advance(Clock(rospy.Time(9)))  # older clock delivery does not close tick 10
+        output.publish(self.diagnostic(10, 9500))
+        output.advance(Clock(rospy.Time(10)))
+        self.assertEqual(received, [])
+        output.advance(Clock(rospy.Time(11)))
+        output.publish(self.diagnostic(10, 9600))  # delayed duplicate for an already sent tick
+        output.advance(Clock(rospy.Time(12)))
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0].header.stamp, rospy.Time(10))
+        self.assertEqual(received[0].status[0].values[0].value, "9500")
+
+    def test_same_tick_source_fault_and_actual_clock_rollback_stay_visible(self):
+        from metro_sim2_livox_observation import TickStatusPublisher
+
+        received = []
+        output = TickStatusPublisher(SimpleNamespace(publish=received.append))
+        output.publish(self.diagnostic(10, 9000, "source_changed"))
+        output.publish(self.diagnostic(10, 9500))
+        output.advance(Clock(rospy.Time(11)))
+        output.publish(self.diagnostic(8, 7500, stream="input_stale"))
+        output.advance(Clock(rospy.Time(9)))
+        self.assertEqual([msg.header.stamp.to_sec() for msg in received], [10.0, 8.0])
+        self.assertEqual(received[0].status[0].values[1].value, "source_changed")
+        self.assertEqual(received[1].status[0].values[2].value, "input_stale")
 
 
 class StopActionAckTests(unittest.TestCase):
