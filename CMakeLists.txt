@@ -12,6 +12,9 @@ find_package(catkin REQUIRED COMPONENTS
   rospy
 )
 
+find_package(gazebo REQUIRED)
+find_package(Qt5 REQUIRED COMPONENTS Widgets)
+
 ## System dependencies are found with CMake's conventions
 # find_package(Boost REQUIRED COMPONENTS system)
 
@@ -149,9 +152,18 @@ include_directories(
 #   ${catkin_LIBRARIES}
 # )
 
+add_library(indooruav_metro_structure_lock SHARED src/metro_structure_lock.cpp)
+set_target_properties(indooruav_metro_structure_lock PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+target_include_directories(indooruav_metro_structure_lock PRIVATE ${GAZEBO_INCLUDE_DIRS})
+target_link_libraries(indooruav_metro_structure_lock PRIVATE Qt5::Widgets ${GAZEBO_LIBRARIES})
+
 #############
 ## Install ##
 #############
+
+install(TARGETS indooruav_metro_structure_lock
+  LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+)
 
 # all install targets should use catkin DESTINATION variables
 # See http://ros.org/doc/api/catkin/html/adv_user_guide/variables.html

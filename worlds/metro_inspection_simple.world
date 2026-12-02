@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <!-- Lightweight illustrative metro inspection scene, Gazebo Classic 11 / SDF 1.6.
      All 15 static objects have matching box visual and collision geometry.
-     Units: metres. X: train length, Z: up. No aircraft, plugins, or model URIs.
+     Units: metres. X: train length, Z: up. No aircraft or model URIs.
      Ground top=-0.20 preserves existing spawn (0,7.5,0): Solo body bottom=-0.13.
      Train roof=3.40; transparent ceiling underside=7.80. Inspection height=4.80.
      Orange obstacles are independent models; edit their model pose/box size.
@@ -32,6 +32,13 @@
         <pose>32 -30 25 0 0.60 2.39</pose>
         <view_controller>orbit</view_controller>
       </camera>
+      <plugin name="metro_structure_lock" filename="libindooruav_metro_structure_lock.so">
+        <model>ceiling_transparent</model>
+        <model>endwall_x_positive_transparent</model>
+        <model>endwall_x_negative_transparent</model>
+        <model>wall_north</model>
+        <model>wall_south</model>
+      </plugin>
     </gui>
     <model name="ground">
       <static>true</static>

@@ -30,6 +30,8 @@ rosrun indooruav_simulate sim_launcher_gui.py
 
 首次构建或修改代码后运行 `catkin_make`。已有构建时，加载环境后可直接运行启动器。默认 ROS Master 地址为 `http://127.0.0.1:11311`。在「环境与地图」可单独启动或停止本窗口管理的 Master，也可以复用已有的 Master。
 
+地铁世界的天花板和四面墙在 Gazebo 界面中已锁定，测试障碍物仍可通过移动工具调整。更新锁定功能后，在 Catkin 工作空间重建仿真包并重启 Gazebo。
+
 ## 操控页使用流程
 
 1. 在「环境与地图」先启动 ROS Master，或确认已有 Master 显示「外部运行」，再依次启动 Gazebo / PX4 SITL、MAVROS 和雷达 / IMU 桥接。需要新地图时启动建图，保存 PCD 到 `indooruav_localize/map3d`。使用现有地图时选择 `metro_sim2.pcd` 并启动定位。上位机会把所选文件名写入共用的 `indooruav_localize/config/localize.yaml` 的 `localizer.auto_reloc.pcd_name`。等待重定位成功和新鲜的全局里程计。实机使用同一份 YAML 时，下次启动也会读取写入的地图。切换建图和定位时先停止当前节点。
