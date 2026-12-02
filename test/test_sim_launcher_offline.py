@@ -619,6 +619,77 @@ class CoreRouteTests(unittest.TestCase):
         core._on_phase(SimpleNamespace(data="Land"))
         self.assertEqual(core.landing_stop, stops[0])
 
+    def test_forward_route_relay_normalizes_tracker_rotations(self):
+        from copy import deepcopy
+        from geometry_msgs.msg import PoseStamped
+        from indooruav_avoidance.msg import RouteProgress
+
+        relay = bridge.MetroCoreBridge.__new__(bridge.MetroCoreBridge)
+        relay.forward_route = Mock()
+        route = RouteProgress()
+        route.header.stamp = rospy.Time(12, 50)
+        route.odometry.header.stamp = rospy.Time(11, 900000000)
+        route.odometry.header.frame_id = "map"
+        route.odometry.child_frame_id = "body"
+        route.odometry.pose.pose.position.x = 2.25
+        route.odometry.pose.pose.orientation.z = 0.6 * 1.00000135
+        route.odometry.pose.pose.orientation.w = 0.8 * 1.00000135
+        waypoint = PoseStamped()
+        waypoint.pose.orientation.w = 1.00000135
+        route.effective_path.poses = [waypoint]
+        route.task_id = "current-flight"
+        route.segment_index = 5
+        route.source_index = 6
+        route.active = True
+        route.policy_modes = "000"
+        route._connection_header = {"callerid": "/outside_tracker"}
+        relay._relay_forward_route(route)
+        relay.forward_route.publish.assert_not_called()
+
+        route._connection_header = {"callerid": "/waypoint_tracker_node"}
+        expected = deepcopy(route)
+        expected.odometry.pose.pose.orientation.z = 0.6
+        expected.odometry.pose.pose.orientation.w = 0.8
+        expected.effective_path.poses[0].pose.orientation.w = 1.0
+        relay._relay_forward_route(route)
+        relay.forward_route.publish.assert_called_once_with(expected)
+        self.assertEqual(route.effective_path.poses[0].pose.orientation.w, 1.00000135)
+
+        route.odometry.pose.pose.orientation.w = 0.5
+        relay._relay_forward_route(route)
+        relay.forward_route.publish.assert_called_once()
+
+    def test_forward_tf_relay_preserves_exact_stamp_and_uses_localizer_only(self):
+        from geometry_msgs.msg import TransformStamped
+        from tf2_msgs.msg import TFMessage
+
+        relay = bridge.MetroCoreBridge.__new__(bridge.MetroCoreBridge)
+        relay.forward_tf = Mock()
+        edge = TransformStamped()
+        edge.header.frame_id = "map"
+        edge.header.stamp = rospy.Time(11, 900000000)
+        edge.child_frame_id = "local"
+        edge.transform.translation.x = 2.25
+        edge.transform.rotation.w = 1.00000135
+        unrelated = TransformStamped()
+        unrelated.header.frame_id = "world"
+        unrelated.child_frame_id = "base_link"
+        unrelated.transform.rotation.w = 1.0
+        message = TFMessage([edge, unrelated])
+        message._connection_header = {"callerid": "/gazebo"}
+        relay._relay_forward_tf(message)
+        relay.forward_tf.publish.assert_not_called()
+
+        message._connection_header = {"callerid": "/localizer_node"}
+        relay._relay_forward_tf(message)
+        output = relay.forward_tf.publish.call_args.args[0]
+        self.assertEqual(len(output.transforms), 1)
+        self.assertEqual(output.transforms[0].header, edge.header)
+        self.assertEqual(output.transforms[0].child_frame_id, edge.child_frame_id)
+        self.assertEqual(output.transforms[0].transform.translation, edge.transform.translation)
+        self.assertEqual(output.transforms[0].transform.rotation.w, 1.0)
+        self.assertEqual(edge.transform.rotation.w, 1.00000135)
+
     def test_default_route_and_launch_start_match_fangz1(self):
         waypoint = SCRIPTS.parents[1] / "indooruav_waypoint/waypoints/fangz1.yaml"
         stops = bridge.route_stops(waypoint)

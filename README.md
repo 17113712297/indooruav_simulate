@@ -44,7 +44,7 @@ rosrun indooruav_simulate sim_launcher_gui.py
 
 「任务飞行」从 `indooruav_avoidance/config/spatial_observation.yaml` 读取航段模式、前向和侧向余量、障碍观察距离及记忆确认帧数。启动 Core 使用界面的当前值，并保留仿真专用的雷达来源、外参、超时和停车预算。点击「保存到避障配置」会写回共用 YAML，供后续仿真和实机读取。
 
-使用「只悬停」时，航线须包含两个分界点。仿真点云会等到原始采样时刻的定位 TF 可用再进入避障检测。过期点云会丢弃，断流仍会触发 Core 保护暂停。构建避障节点时使用 `catkin_make -DINDOORUAV_BUILD_SPATIAL=ON -j3 -l3`。下拉设置在下一次启动 Core 时生效。
+使用「只悬停」时，航线须包含两个分界点。仿真点云会等到原始采样时刻的定位 TF 可用再进入避障检测。仿真避障对定位 TF 和航线里程计的微小四元数偏差做归一化，保留原始采样时间戳。仿真单帧处理预算为 0.65 秒。过期点云会丢弃，断流仍会触发 Core 保护暂停。构建避障节点时使用 `catkin_make -DINDOORUAV_BUILD_SPATIAL=ON -j3 -l3`。下拉设置在下一次启动 Core 时生效。
 
 ## 离线回归
 

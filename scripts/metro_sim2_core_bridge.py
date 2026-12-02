@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Connect the metro Core mission to ControllerSimulate and SITL feedback."""
 
+from copy import deepcopy
 import json
 import math
 from pathlib import Path
@@ -14,6 +15,7 @@ import rospkg
 import rospy
 from diagnostic_msgs.msg import DiagnosticArray
 from geometry_msgs.msg import PoseStamped
+from indooruav_avoidance.msg import RouteProgress
 from indooruav_localize.srv import SlamRelocCheck
 from indooruav_msgs.srv import GimbalAngle, GimbalAngleResponse
 from mavros_msgs.msg import ExtendedState, State
@@ -21,6 +23,7 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String, UInt32
 from std_srvs.srv import Empty, EmptyResponse
+from tf2_msgs.msg import TFMessage
 
 
 MAVROS = "/solo_0/mavros"
@@ -42,6 +45,17 @@ def valid_pose(pose):
     p, q = pose.position, pose.orientation
     return (all(math.isfinite(value) for value in (p.x, p.y, p.z, q.x, q.y, q.z, q.w))
             and any((q.x, q.y, q.z, q.w)))
+
+
+def normalize_sim_rotation(rotation):
+    norm = math.hypot(rotation.x, rotation.y, rotation.z, rotation.w)
+    if not math.isfinite(norm) or abs(norm - 1.0) > 1e-4:
+        return False
+    rotation.x /= norm
+    rotation.y /= norm
+    rotation.z /= norm
+    rotation.w /= norm
+    return True
 
 
 def route_stops(path):
@@ -111,6 +125,14 @@ class MetroCoreBridge:
             rospy.Subscriber(TRACKER + "/status", String, self._record, "tracker", queue_size=1),
             rospy.Subscriber("/Odometry_waypointsid", UInt32, self._on_stop, queue_size=10),
         ]
+        if self.forward_pause:
+            self.forward_tf = rospy.Publisher("/metro_sim2/avoidance/tf", TFMessage, queue_size=20)
+            self.forward_route = rospy.Publisher("/metro_sim2/avoidance/route_progress", RouteProgress, queue_size=4)
+            self.subscribers.extend((
+                rospy.Subscriber("/tf", TFMessage, self._relay_forward_tf, queue_size=20, tcp_nodelay=True),
+                rospy.Subscriber(TRACKER + "/route_progress", RouteProgress, self._relay_forward_route,
+                                 queue_size=4, tcp_nodelay=True),
+            ))
         self.services = [
             rospy.Service("~action/check", Empty, self._enqueue("CheckBeforeTakeOff", self._check)),
             rospy.Service("~action/takeoff", Empty, self._enqueue("TakeOff", self._takeoff)),
@@ -120,6 +142,28 @@ class MetroCoreBridge:
         for name in ("await", "charge", "data_collection", "post_land_workflow", "light_open",
                      "light_close", "video_start", "video_stop", "camera_mode_video", "camera_mode_photo"):
             self.services.append(rospy.Service("~action/" + name, Empty, self._simulate(name)))
+
+    def _relay_forward_tf(self, message):
+        if (message._connection_header or {}).get("callerid") != "/localizer_node":
+            return
+        transforms = []
+        for transform in message.transforms:
+            if transform.header.frame_id != "map" and transform.child_frame_id != "body":
+                continue
+            copy = deepcopy(transform)
+            if normalize_sim_rotation(copy.transform.rotation):
+                transforms.append(copy)
+        if transforms:
+            self.forward_tf.publish(TFMessage(transforms))
+
+    def _relay_forward_route(self, message):
+        if (message._connection_header or {}).get("callerid") != "/waypoint_tracker_node":
+            return
+        route = deepcopy(message)
+        rotations = [route.odometry.pose.pose.orientation]
+        rotations.extend(waypoint.pose.orientation for waypoint in route.effective_path.poses)
+        if all(normalize_sim_rotation(rotation) for rotation in rotations):
+            self.forward_route.publish(route)
 
     def _on_phase(self, message):
         with self.lock:
