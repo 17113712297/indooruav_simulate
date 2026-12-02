@@ -1,0 +1,29 @@
+# Metro Gazebo MID360 snapshot contract. Matches the metro LIO fixed extrinsic.
+map_frame: map
+sensor_frame: livox
+cloud_frame: livox
+expected_adapter_publisher: /livox_observation
+expected_source_publisher: /metro_sim2_livox_scan
+expected_lidar_id: 0
+expected_route_publisher: /waypoint_tracker_node
+expected_route_reference_frame: body
+sensor_from_geometry: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+route_reference_from_geometry: [-0.011, -0.02329, 0.04412, 0.0, 0.0, 0.0, 1.0]
+source_clock_confirmed: true
+offsets_relative_to_header_confirmed: true
+sensor_extrinsics_confirmed: true
+geometry_calibrated: true
+single_scan_cloud_confirmed: true
+route_extrinsics_confirmed: true
+
+# Simulation stopping budget. Maximum launcher speed is 1.0 m/s XY and 0.5 m/s Z.
+risk_horizon_m: 5.0
+risk_action_distance_m: 2.0
+risk_latency_s: 0.5
+risk_speed_bound_mps: 1.12
+risk_braking_distance_m: 1.9
+
+forward_pause_modes:
+  climb: "off"
+  roof_cruise: "off"
+  descend: "off"

@@ -7,6 +7,7 @@
   <arg name="start_x" default="0.106"/>
   <arg name="start_y" default="0.060"/>
   <arg name="config" default="$(find indooruav_simulate)/config/metro_sim2_core.yaml"/>
+  <arg name="forward_obstacle_pause_config" default=""/>
 
   <!-- Gazebo, MAVROS, lidar_transfer, and localization are started separately. -->
   <include file="$(find indooruav_simulate)/launch/metro_sim2_waypoint_tracking.launch">
@@ -23,9 +24,30 @@
   <include file="$(find indooruav_core)/launch/bringup_indooruav_core.launch"/>
   <rosparam command="load" file="$(arg config)"/>
 
+  <group if="$(eval arg('forward_obstacle_pause_config') != '')">
+    <param name="/indooruav_waypoint/waypoint_tracker/publish_memory_route" value="true" type="bool"/>
+    <param name="/indooruav_waypoint/waypoint_tracker/forward_fault_monitor_enabled" value="true" type="bool"/>
+    <node pkg="indooruav_simulate" type="metro_sim2_livox_scan.py" name="metro_sim2_livox_scan" output="screen"/>
+    <!-- Match the fixed LiDAR extrinsic in the metro LIO configuration. -->
+    <node pkg="tf2_ros" type="static_transform_publisher" name="metro_sim2_livox_tf"
+          args="-0.011 -0.02329 0.04412 0 0 0 1 body livox"/>
+    <group>
+      <remap from="/livox/lidar" to="/metro_sim2/avoidance/livox"/>
+      <include file="$(find indooruav_avoidance)/launch/livox_observation.launch">
+        <arg name="expected_sensor_frame" value="livox"/>
+        <arg name="source_ros_clock" value="true"/>
+      </include>
+    </group>
+    <include file="$(find indooruav_avoidance)/launch/forward_obstacle_pause.launch">
+      <arg name="config" value="$(arg forward_obstacle_pause_config)"/>
+      <arg name="required" value="false"/>
+    </include>
+  </group>
+
   <node name="metro_sim2_core_bridge" pkg="indooruav_simulate" type="metro_sim2_core_bridge.py"
         output="screen" required="true">
     <param name="waypoints" value="$(arg waypoints)" type="str"/>
     <param name="takeoff_altitude" value="$(arg takeoff_altitude)" type="double"/>
+    <param name="forward_pause" value="$(eval arg('forward_obstacle_pause_config') != '')" type="bool"/>
   </node>
 </launch>

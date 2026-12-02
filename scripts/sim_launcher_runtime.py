@@ -21,6 +21,7 @@ import uuid
 import xmlrpc.client
 
 from geometry_msgs.msg import PoseStamped, Twist
+from indooruav_msgs.srv import RecordWaypointTransitionRequest
 from mavros_msgs.msg import ExtendedState, State
 from nav_msgs.msg import Odometry
 from rosgraph_msgs.msg import Clock
@@ -29,7 +30,7 @@ from std_msgs.msg import String
 import rospy
 import yaml
 
-from metro_sim2_core_bridge import route_stops, valid_pose
+from metro_sim2_core_bridge import route_stops, valid_pose, validate_staged_route
 
 
 MAVROS = "/solo_0/mavros"
@@ -43,6 +44,9 @@ CONTROL = ("manual", "tracker", "core")
 SETPOINTS = (MAVROS + "/setpoint_velocity/cmd_vel", MAVROS + "/setpoint_raw/local")
 DEFAULT_ROUTE = "fangz1.yaml"
 DEFAULT_MAP = "metro_sim2.pcd"
+AVOIDANCE_STAGES = ("climb", "roof_cruise", "descend")
+AVOIDANCE_MODES = ("off", "hover_only", "stage_avoidance")
+DEFAULT_AVOIDANCE = ("off", "off", "off")
 FRESH_POSE = 0.5
 LABELS = {
     "master": "ROS master", "world": "Gazebo / PX4 SITL", "mavros": "MAVROS",
@@ -141,9 +145,50 @@ env -0
     return dict(os.fsdecode(entry).split("=", 1) for entry in result.stdout.split(b"\0") if entry)
 
 
-def convert_map(pcd, route, scripts, output):
+def map_products(route, map2d, waypoint_pixels):
+    return map2d / f"{route.stem}.png", waypoint_pixels / f"{route.stem}_pixel.yaml"
+
+
+def publish_map_products(products, overwrite):
+    # Stage in each destination so individual updates are atomic even across mounts.
+    from contextlib import ExitStack
+
+    staged = []
+    written = []
+    with ExitStack() as stack:
+        for source, target in products:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=target.parent)))
+            candidate, backup = work / target.name, work / "previous"
+            shutil.copyfile(source, candidate)
+            if target.is_symlink():
+                raise FileExistsError(f"输出路径是符号链接：{target}")
+            if overwrite and target.exists():
+                os.link(target, backup)
+            staged.append((candidate, target, backup))
+        try:
+            for candidate, target, backup in staged:
+                if backup.exists():
+                    candidate.replace(target)
+                else:
+                    os.link(candidate, target)
+                written.append((target, backup))
+        except OSError:
+            for target, backup in reversed(written):
+                if backup.exists():
+                    backup.replace(target)
+                else:
+                    target.unlink()
+            raise
+
+
+def convert_map(pcd, route, scripts, output, map2d, waypoint_pixels, *, overwrite=False):
     from PIL import Image
 
+    image, pixels = map_products(route, map2d, waypoint_pixels)
+    for target in (image, pixels):
+        if target.is_symlink() or (target.exists() and not overwrite):
+            raise FileExistsError(f"输出文件已存在：{target}")
     stops = route_stops(route)
     source = yaml.safe_load(route.read_text(encoding="utf-8"))
     source["map3d_name"] = pcd.stem
@@ -152,7 +197,7 @@ def convert_map(pcd, route, scripts, output):
             waypoint[key] = float(waypoint[key])
 
     folder = Path(tempfile.mkdtemp(prefix="map2d-", dir=output))
-    image, pixels, transform = (folder / name for name in ("map.png", "stop_pixels.yaml", "transform.yaml"))
+    transform = folder / "transform.yaml"
     log_path = folder / "conversion.log"
     with tempfile.TemporaryDirectory(prefix="legacy-", dir=folder) as temp, log_path.open("w", encoding="utf-8") as log:
         stage = Path(temp)
@@ -203,11 +248,10 @@ def convert_map(pcd, route, scripts, output):
                 or any(not all(math.isfinite(entry[key]) for key in ("px", "py")) for entry in entries)):
             raise RuntimeError(f"停留点像素坐标与航线不匹配。查看 {folder}")
 
-        legacy_image.replace(image)
-        pixels.write_text(yaml.safe_dump(entries, sort_keys=False), encoding="utf-8")
-    meta.update(pcd=str(pcd), route=str(route), image=image.name, stop_pixels=pixels.name)
+        publish_map_products(((legacy_image, image), (legacy_pixels, pixels)), overwrite)
+    meta.update(pcd=str(pcd), route=str(route), image=str(image), stop_pixels=str(pixels))
     transform.write_text(yaml.safe_dump(meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    return folder, values
+    return image, pixels, values
 
 
 class Simulator:
@@ -228,6 +272,8 @@ class Simulator:
         self.paths = {pkg: src / f"indooruav_{pkg}" for pkg in ("localize", "simulate", "waypoint")}
         self.maps = self.paths["localize"] / "map3d"
         self.routes = self.paths["waypoint"] / "waypoints"
+        self.map2d = self.paths["localize"] / "map2d"
+        self.waypoint_pixels = self.paths["waypoint"] / "waypoints_pixel"
         master, port = loopback_master(os.environ.get("ROS_MASTER_URI", "http://127.0.0.1:11311"))
         self.lock_file = (output.parent / f".ros-{port}.lock").open("a")
         try:
@@ -509,7 +555,8 @@ class Simulator:
             return bool(other or NODES["tracker"] & graph.nodes or NODES["core"] & graph.nodes)
         return owner == "tracker" and bool(NODES["core"] & graph.nodes)
 
-    def start(self, key, *, map_name="", route_name="", xy="0.35", z="0.20", interval="3", resume=False):
+    def start(self, key, *, map_name="", route_name="", xy="0.35", z="0.20", interval="3",
+              avoidance_modes=DEFAULT_AVOIDANCE):
         graph = self.ensure_master()
         if self.active(key, graph):
             raise RuntimeError(f"{LABELS[key]}已经运行，现有进程继续保留")
@@ -548,25 +595,24 @@ class Simulator:
         elif key == "recorder":
             pcd = self.selected(self.maps, map_name, ".pcd")
             self.require_localized(graph, pcd.name)
-            path = self.selected(self.routes, route_name, ".yaml", existing=resume)
-            if not resume and (path.exists() or path.is_symlink()):
-                raise RuntimeError("航点文件已存在。选择明确续录或另取文件名")
+            path = self.selected(self.routes, route_name, ".yaml", existing=False)
+            if path.exists() or path.is_symlink():
+                raise RuntimeError("航点文件已存在，请另取文件名")
             period = bounded(interval, "自动录制间隔（秒）", 0.5, 300.0)
             command = ["roslaunch", "indooruav_simulate", "sim_waypoint_recorder.launch",
-                       f"waypoints:={path}", f"interval:={period}",
-                       f"resume:={str(resume).lower()}"]
+                       f"waypoints:={path}", f"interval:={period}"]
             self.recorder_path = path
             self.recorder_dirty = False
             self.recorder_auto = False
         else:
-            command = self.control_command(key, graph, map_name, route_name, xy, z)
+            command = self.control_command(key, graph, map_name, route_name, xy, z, avoidance_modes=avoidance_modes)
         if key == "core":
             with self.samples_lock:
                 self.samples.pop("core", None)
         self.spawn(key, command)
         if key == "recorder":
             required = {RECORDER + "/" + action for action in
-                        ("record", "save", "clear", "auto_record_start", "auto_record_stop")}
+                        ("record", "record_transition", "save", "clear", "auto_record_start", "auto_record_stop")}
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and self.owned(key):
                 if required.issubset(self.require_graph().services):
@@ -575,7 +621,7 @@ class Simulator:
             self.terminate(key)
             raise RuntimeError("航点录制服务未就绪")
 
-    def control_command(self, key, graph, map_name, route_name, xy, z):
+    def control_command(self, key, graph, map_name, route_name, xy, z, *, avoidance_modes=DEFAULT_AVOIDANCE):
         if self.flight_conflicts(graph, None):
             raise RuntimeError("手动、独立跟踪与 Core 共用控制器。先关闭已有控制入口")
         if not self.grounded() or self.pose("px4_pose") is None:
@@ -608,6 +654,21 @@ class Simulator:
         vertical = bounded(z, "升降巡航速度（m/s）", 0.05, 0.5)
         launch_file = "metro_sim2_core.launch" if key == "core" else "metro_sim2_waypoint_tracking.launch"
         command = ["roslaunch", "indooruav_simulate", launch_file]
+        if key == "core":
+            if (len(avoidance_modes) != len(AVOIDANCE_STAGES)
+                    or any(mode not in AVOIDANCE_MODES for mode in avoidance_modes)
+                    or avoidance_modes[2] == "stage_avoidance"):
+                raise ValueError("避障阶段选项无效")
+            if "hover_only" in avoidance_modes:
+                validate_staged_route(source)
+                config = yaml.safe_load((self.paths["simulate"] / "config/metro_sim2_forward_pause.yaml").read_text())
+                config["forward_pause_modes"] = dict(zip(AVOIDANCE_STAGES, avoidance_modes))
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="forward-pause-",
+                                                 suffix=".yaml", dir=self.output, delete=False) as settings:
+                    yaml.safe_dump(config, settings, sort_keys=False)
+                command.append(f"forward_obstacle_pause_config:={settings.name}")
+            if "stage_avoidance" in avoidance_modes:
+                self.log("选择了避障绕行：该阶段当前按关避障执行")
         self.control_paths[key] = pcd.name, route.name, horizontal, vertical
         self.control_route_hashes[key] = hashlib.sha256(route.read_bytes()).digest()
         return command + [f"waypoints:={route}", f"xy_speed:={horizontal}", f"z_speed:={vertical}",
@@ -647,7 +708,7 @@ class Simulator:
         self.log(f"保存地图 {destination}")
         return destination.name
 
-    def record(self, action):
+    def record(self, action, transition=None):
         if not self.owned("recorder"):
             raise RuntimeError("先由本窗口启动录制器")
         if action in ("save", "clear"):
@@ -656,15 +717,22 @@ class Simulator:
             if any(self.owned(key) and paths[1] == self.recorder_path.name
                    for key, paths in self.control_paths.items()):
                 raise RuntimeError("这条航线正由飞行入口使用。请先结束飞行并关闭该入口")
-        if action in ("record", "auto_record_start"):
+        records = ("record", "record_transition", "auto_record_start")
+        if action in records:
             self.require_localized(self.require_graph())
-        result = self.service(RECORDER + "/" + action)
+        if action == "record_transition":
+            if transition not in (RecordWaypointTransitionRequest.START, RecordWaypointTransitionRequest.END):
+                raise ValueError("分界类型无效")
+            result = self.service(RECORDER + "/record_transition",
+                                  {"transition": transition, "has_pitch": False, "pitch": 0.0})
+        else:
+            result = self.service(RECORDER + "/" + action)
         self.log(result.get("message", action))
         if action == "auto_record_start":
             self.recorder_auto = True
         elif action == "auto_record_stop":
             self.recorder_auto = False
-        if action in ("record", "auto_record_start"):
+        if action in records:
             self.recorder_dirty = True
         elif action in ("save", "clear"):
             self.recorder_dirty = False

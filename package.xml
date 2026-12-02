@@ -69,6 +69,8 @@
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>indooruav_controller</exec_depend>
   <exec_depend>indooruav_core</exec_depend>
+  <exec_depend>indooruav_avoidance</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
   <exec_depend>indooruav_localize</exec_depend>
   <exec_depend>indooruav_msgs</exec_depend>
   <exec_depend>indooruav_waypoint</exec_depend>

@@ -12,11 +12,13 @@ import yaml
 
 import rospkg
 import rospy
+from diagnostic_msgs.msg import DiagnosticArray
 from geometry_msgs.msg import PoseStamped
 from indooruav_localize.srv import SlamRelocCheck
 from indooruav_msgs.srv import GimbalAngle, GimbalAngleResponse
 from mavros_msgs.msg import ExtendedState, State
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String, UInt32
 from std_srvs.srv import Empty, EmptyResponse
 
@@ -59,6 +61,27 @@ def route_stops(path):
     return stops
 
 
+def validate_staged_route(source):
+    points = source["waypoints"]
+    start, end = [], []
+    for index, point in enumerate(points):
+        transition = point.get("transition", "void")
+        if transition in ("start", "enter_roof_cruise"):
+            start.append(index)
+        elif transition in ("end", "exit_roof_cruise"):
+            end.append(index)
+        elif transition not in ("void", "none"):
+            raise RuntimeError("航线包含无法识别的分界标记")
+    if len(start) != 1 or len(end) != 1 or not start[0] < end[0]:
+        raise RuntimeError("启用只悬停需要按顺序设置一个爬升结束分界和一个车顶巡航结束分界")
+    if points[0].get("stop") is not True or points[-1].get("stop") is not True:
+        raise RuntimeError("启用只悬停的航线须从停留点开始并在停留点结束")
+    positions = [tuple(float(point[axis]) for axis in ("x", "y", "z")) for point in points]
+    for first, last in zip((0, start[0], end[0]), (start[0], end[0], len(points) - 1)):
+        if not any(point != positions[first] for point in positions[first + 1:last + 1]):
+            raise RuntimeError("分界前、中间和分界后各需要一段不同位置的航线")
+
+
 class MetroCoreBridge:
     def __init__(self):
         self.lock = threading.Lock()
@@ -68,6 +91,9 @@ class MetroCoreBridge:
         if not route.is_absolute():
             route = Path(rospkg.RosPack().get_path("indooruav_waypoint")) / route
         stops = route_stops(route)
+        self.forward_pause = rospy.get_param("~forward_pause", False)
+        if self.forward_pause:
+            validate_staged_route(yaml.safe_load(route.read_text(encoding="utf-8")))
         self.first_stop, self.last_stop = stops[0], stops[-1]
         self.stop_count = len(stops)
         self.takeoff_altitude = rospy.get_param("~takeoff_altitude", self.first_stop[2])
@@ -226,6 +252,12 @@ class MetroCoreBridge:
         if rospy.get_param(MAVROS + "/setpoint_velocity/mav_frame", "") != "LOCAL_NED":
             return "MAVROS velocity frame must be LOCAL_NED"
         try:
+            if self.forward_pause:
+                rospy.wait_for_message("/indooruav/avoidance/forward_pause/status", DiagnosticArray, timeout=1.5)
+                scan = rospy.wait_for_message("/indooruav/avoidance/raw_livox_cloud", PointCloud2, timeout=1.5)
+                age = (rospy.Time.now() - scan.header.stamp).to_sec()
+                if scan.header.frame_id != "livox" or scan.width == 0 or not 0 <= age <= 0.5:
+                    return "等待新鲜的仿真避障点云"
             response = self._call("/slam_reloc_check", SlamRelocCheck, code=True)
             if not response.status:
                 return "/slam_reloc_check returned status=false"

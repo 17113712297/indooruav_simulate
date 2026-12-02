@@ -15,12 +15,16 @@ from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from PIL import Image, ImageTk
+from indooruav_msgs.srv import RecordWaypointTransitionRequest
 
 # Catkin's devel launcher executes this source file from a different directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sim_launcher_runtime import (
-    DEFAULT_MAP, DEFAULT_ROUTE, LABELS, Simulator, bounded, convert_map,
+    DEFAULT_MAP, DEFAULT_ROUTE, LABELS, Simulator, bounded, convert_map, map_products,
 )
+
+
+AVOIDANCE_LABELS = {"关避障": "off", "只悬停": "hover_only", "避障绕行": "stage_avoidance"}
 
 
 class Launcher:
@@ -48,6 +52,7 @@ class Launcher:
         self.interval = tk.StringVar(value="3.0")
         self.xy_speed = tk.StringVar(value="0.35")
         self.z_speed = tk.StringVar(value="0.20")
+        self.avoidance = tuple(tk.StringVar(value="关避障") for _ in range(3))
         self.horizontal_step = tk.StringVar(value="0.10")
         self.vertical_step = tk.StringVar(value="0.05")
         self.yaw_step = tk.StringVar(value="5")
@@ -148,7 +153,6 @@ class Launcher:
         self.route_picker = ttk.Combobox(recorder, textvariable=self.route, state="readonly", width=23)
         self.route_picker.grid(row=0, column=1, sticky="ew", padx=4)
         self.button(recorder, "刷新", self.refresh_files, 0, 2)
-        self.button(recorder, "续录所选", lambda: self.start("recorder", True), 0, 3)
         self.field(recorder, "新航线名", self.new_route, 1, 0)
         self.button(recorder, "创建录制", lambda: self.start("recorder"), 1, 2)
         self.button(recorder, "停止录制器", lambda: self.stop("recorder"), 1, 3)
@@ -158,10 +162,14 @@ class Launcher:
         self.button(recorder, "记停留点", lambda: self.record("record"), 3, 1)
         self.button(recorder, "保存航线", lambda: self.record("save"), 3, 2)
         self.button(recorder, "清空内存", self.clear_route, 3, 3)
+        self.button(recorder, "标记爬升结束",
+                    lambda: self.record("record_transition", RecordWaypointTransitionRequest.START), 4, 1)
+        self.button(recorder, "标记车顶巡航结束",
+                    lambda: self.record("record_transition", RecordWaypointTransitionRequest.END), 4, 2, columnspan=2)
         ttk.Label(recorder, textvariable=self.record_status, wraplength=470).grid(
-            row=4, column=0, columnspan=4, sticky="w", padx=4)
-        ttk.Label(recorder, text="手动录制为停留点，自动录制为穿越点。跟踪时使用首末停留点之间的航点。",
-                  wraplength=430).grid(row=5, column=0, columnspan=4, sticky="w", padx=4)
+            row=5, column=0, columnspan=4, sticky="w", padx=4)
+        ttk.Label(recorder, text="手动录制为停留点，自动录制为穿越点。分界点按爬升、车顶巡航的顺序标记。",
+                  wraplength=430).grid(row=6, column=0, columnspan=4, sticky="w", padx=4)
         maps = ttk.Labelframe(page, text="二维地图", padding=7)
         maps.pack(fill="both", expand=True, pady=(8, 0))
         maps.columnconfigure(0, weight=1)
@@ -190,6 +198,14 @@ class Launcher:
             self.process_row(group, owner, 0)
             for col, (label, action) in enumerate(actions):
                 self.button(group, label, lambda owner=owner, action=action: self.fly(owner, action), 1, col)
+            if owner == "core":
+                for row, (title, variable) in enumerate(zip(("起飞阶段", "巡航阶段", "降落阶段"), self.avoidance), 2):
+                    ttk.Label(group, text=title).grid(row=row, column=0, sticky="w", padx=4)
+                    choices = tuple(AVOIDANCE_LABELS) if row < 4 else ("关避障", "只悬停")
+                    ttk.Combobox(group, textvariable=variable, values=choices, state="readonly", width=11).grid(
+                        row=row, column=1, sticky="ew", padx=3, pady=2)
+                ttk.Label(group, text="启动 Core 时生效。避障绕行目前按关避障执行。", wraplength=430).grid(
+                    row=5, column=0, columnspan=4, sticky="w", padx=4, pady=(3, 0))
         ttk.Label(page, textvariable=self.flight_status, wraplength=450).pack(anchor="w", pady=7)
         ttk.Label(page, text="Core 执行模拟媒体动作，并在末停留点降落。", wraplength=450).pack(anchor="w")
 
@@ -246,13 +262,13 @@ class Launcher:
                 self.sim.log(f"{label}失败 · {error}")
                 self.messages.put(("error", str(error)))
 
-    def start(self, key, resume=False):
+    def start(self, key):
         options = dict(map_name=self.map.get(), route_name=self.route.get(),
-                       xy=self.xy_speed.get(), z=self.z_speed.get(), interval=self.interval.get(), resume=resume)
-        if key == "recorder" and not resume:
+                       xy=self.xy_speed.get(), z=self.z_speed.get(), interval=self.interval.get())
+        if key == "recorder":
             options["route_name"] = self.new_route.get()
-        if resume and not messagebox.askyesno("续录", f"将加载 {options['route_name']} 并在保存时更新该航线。继续？"):
-            return
+        if key == "core":
+            options["avoidance_modes"] = tuple(AVOIDANCE_LABELS[mode.get()] for mode in self.avoidance)
         self.submit(f"启动 {LABELS[key]}", lambda: self.sim.start(key, **options))
 
     def stop(self, key):
@@ -275,11 +291,11 @@ class Launcher:
             self.map.set(name)
         self.submit("保存三维地图", lambda: self.sim.save_map(name), saved)
 
-    def record(self, action):
+    def record(self, action, transition=None):
         def saved(_):
             self.refresh_files()
             self.route.set(self.sim.recorder_path.name)
-        self.submit("航点录制", lambda: self.sim.record(action), saved if action == "save" else None)
+        self.submit("航点录制", lambda: self.sim.record(action, transition), saved if action == "save" else None)
 
     def clear_route(self):
         if messagebox.askyesno("清空内存", "清空当前内存航点？已经保存的 YAML 会保留。"):
@@ -287,15 +303,27 @@ class Launcher:
 
     def generate_map(self):
         map_name, route_name = self.map.get(), self.route.get()
-        def generate():
+        try:
             pcd = self.sim.selected(self.sim.maps, map_name, ".pcd")
             route = self.sim.selected(self.sim.routes, route_name, ".yaml")
-            return convert_map(pcd, route, self.sim.paths["localize"] / "scripts", self.output)
+        except (ValueError, RuntimeError) as error:
+            self.command_status.set(str(error))
+            return
+        existing = [str(path) for path in map_products(route, self.sim.map2d, self.sim.waypoint_pixels) if path.exists()]
+        if existing and not messagebox.askyesno("更新生成文件", "替换以下已有文件？\n" + "\n".join(existing)):
+            return
+
+        def generate():
+            return convert_map(pcd, route, self.sim.paths["localize"] / "scripts", self.output,
+                               self.sim.map2d, self.sim.waypoint_pixels, overwrite=bool(existing))
+
         def generated(result):
-            self.projection = (*result, map_name, route_name)
+            image, pixels, transform = result
+            self.projection = image, transform, map_name, route_name
             self.preview_size = None
             self.draw_preview()
-            self.sim.log(f"二维地图已保存 · {result[0]}")
+            self.sim.log(f"二维地图已保存 · {image}")
+            self.sim.log(f"航点像素坐标已保存 · {pixels}")
         self.submit("生成二维地图", generate, generated)
 
     def draw_preview(self):
@@ -304,7 +332,7 @@ class Launcher:
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         if min(width, height) < 10 or self.preview_size == (width, height):
             return
-        with Image.open(self.projection[0] / "map.png") as image:
+        with Image.open(self.projection[0]) as image:
             self.image_dimensions = image.size
             image.thumbnail((width, height))
             self.preview = ImageTk.PhotoImage(image)

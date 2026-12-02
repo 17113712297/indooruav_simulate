@@ -22,6 +22,9 @@
   <param name="/indooruav_waypoint/waypoint_tracker/services/cruise_complete" value="$(arg cruise_complete_service)"/>
   <param name="/indooruav_waypoint/waypoint_tracker/services/return_complete" value="$(arg return_complete_service)"/>
 
+  <node pkg="indooruav_simulate" type="metro_sim_stop_action_ack.py"
+        name="metro_sim_stop_action_ack" output="screen"/>
+
   <include file="$(find indooruav_simulate)/launch/metro_sim_controller.launch">
     <arg name="takeoff_altitude" value="$(arg takeoff_altitude)"/>
     <arg name="start_x" value="$(arg start_x)"/>

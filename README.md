@@ -9,9 +9,9 @@
 | 仿真环境 | [msg_MID360.launch](launch/msg_MID360.launch) 启动 Gazebo 和 PX4 SITL。操控页加载 [地铁场景](worlds/metro_inspection_simple.world)，使用 `models/solo` 和 `models/mid360` 模型。 |
 | 飞控与传感器桥接 | [px4.launch](launch/px4.launch) 启动 MAVROS，操控页将速度指令坐标系设为 `LOCAL_NED`。[lidar_transfer.py](scripts/lidar_transfer.py) 把 `/Odometry` 转给 MAVROS 的视觉位姿接口，并将 MAVROS IMU 数据转发到 `/livox/imu`。 |
 | 三维建图与定位 | 操控页调用 `indooruav_localize` 建图、保存 PCD，或加载已有 PCD 做重定位。定位成功后，航点录制和跟踪使用 `map` 坐标系下的 `/Odometry_global`。 |
-| 航点录制与二维地图 | [sim_waypoint_recorder.launch](launch/sim_waypoint_recorder.launch) 支持新建和续录。手动记录停留点，自动录制穿越点。可用所选 PCD 和航线生成二维地图、停留点像素坐标和坐标变换。 |
+| 航点录制与二维地图 | [sim_waypoint_recorder.launch](launch/sim_waypoint_recorder.launch) 支持新建航线。可手动记录停留点或标记两个巡检分界点，自动录制穿越点。可用所选 PCD 和航线生成二维地图、停留点像素坐标和坐标变换。 |
 | 手动飞行与独立跟踪 | [手飞启动配置](launch/metro_sim_controller.launch) 接入仿真控制器，支持起降、点按调速和归零悬停。[独立跟踪启动配置](launch/metro_sim2_waypoint_tracking.launch) 调用 `indooruav_waypoint` 执行所选航线，支持执行、暂停、继续和显式降落。 |
-| Core 巡检 | [metro_sim2_core.launch](launch/metro_sim2_core.launch) 接入 Core 状态机和航点跟踪。[仿真桥接](scripts/metro_sim2_core_bridge.py) 处理起飞、末停留点降落、媒体动作回执及任务完成。当前拍照录像使用模拟回执，三个航段的避障开关均为 `off`，见 [Core 仿真配置](config/metro_sim2_core.yaml)。 |
+| Core 巡检 | [metro_sim2_core.launch](launch/metro_sim2_core.launch) 接入 Core 状态机和航点跟踪。[仿真桥接](scripts/metro_sim2_core_bridge.py) 处理起飞、末停留点降落、媒体动作回执及任务完成。当前拍照录像使用模拟回执。起飞、巡航和降落三段默认关避障，可在操控页单独选择只悬停。前两段的避障绕行选项目前按关避障运行。 |
 
 [操控页脚本](scripts/sim_launcher_gui.py) 提供四个操作页和实时日志。[运行模块](scripts/sim_launcher_runtime.py) 管理 ROS Master、仿真时钟和子进程，检查定位和飞控反馈，并让手飞、独立跟踪和 Core 三个控制入口互斥。
 
@@ -33,10 +33,12 @@ rosrun indooruav_simulate sim_launcher_gui.py
 ## 操控页使用流程
 
 1. 在「环境与地图」依次启动 Gazebo / PX4 SITL、MAVROS 和雷达 / IMU 桥接。需要新地图时启动建图，保存 PCD 到 `indooruav_localize/map3d`。使用现有地图时选择 `metro_sim2.pcd` 并启动定位，等待重定位成功和新鲜的全局里程计。切换建图和定位时先停止当前节点。
-2. 在「录制与二维地图」选择已有航线，或创建、续录航线。录制时标记首末停留点，跟踪时使用两点之间的航点。自动录制默认每 3 仿真秒记一个穿越点，保存会结束自动录制。旧版录制器按原规则重写航线文件，并从 `indooruav_localize/config/localize.yaml` 读取 `map3d_name`。录制时请选择与该配置一致的 PCD。航线 YAML 存在 `indooruav_waypoint/waypoints`，默认为与 `metro_sim2.pcd` 配套的 `fangz1.yaml`。
+2. 在「录制与二维地图」选择已有航线，或创建新的录制。用停留点标记航线起点和终点。需要分阶段避障时，依次点击「标记爬升结束」「标记车顶巡航结束」。自动录制默认每 3 仿真秒记一个穿越点，保存会结束自动录制。录制器保存航线文件，并从 `indooruav_localize/config/localize.yaml` 读取 `map3d_name`。录制时请选择与该配置一致的 PCD。航线 YAML 存在 `indooruav_waypoint/waypoints`，默认为与 `metro_sim2.pcd` 配套的 `fangz1.yaml`。
 3. 手飞时，在「手动飞行」启动控制器，显式起飞后点击「启用点按」。方向按钮累加速度，需要悬停时点击「归零悬停」。使用独立跟踪时，在「任务飞行」启动独立跟踪，起飞后点击「执行 / 继续」，结束后显式降落。
 4. 执行完整巡检时，在「任务飞行」启动 Core，等状态到 `Await` 后点击「开始任务」。Core 依次执行起飞、巡航和降落，在末停留点附近着地。默认水平、升降巡航限速分别为 `0.35 m/s`、`0.20 m/s`，修改后重启相应控制入口。
-5. 确认 PX4 已着地且解除武装后，停止飞行入口和录制器，再依次停止建图或定位、桥接、MAVROS、Gazebo。进程日志、二维地图和像素坐标成果写入项目的 `outputs/sim_launcher/<会话目录>`。
+5. 确认 PX4 已着地且解除武装后，停止飞行入口和录制器，再依次停止建图或定位、桥接、MAVROS、Gazebo。进程日志和地图坐标变换写入项目的 `outputs/sim_launcher/<会话目录>`。二维地图 PNG 保存到 `indooruav_localize/map2d`，航点像素坐标 `<航线>_pixel.yaml` 保存到 `indooruav_waypoint/waypoints_pixel`。
+
+使用「只悬停」时，航线须包含两个分界点。构建避障节点时使用 `catkin_make -DINDOORUAV_BUILD_SPATIAL=ON -j3 -l3`。下拉设置在下一次启动 Core 时生效。
 
 ## 离线回归
 

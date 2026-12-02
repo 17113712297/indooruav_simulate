@@ -137,6 +137,70 @@ class LauncherTests(unittest.TestCase):
         self.sim.stop("recorder")
         self.sim.terminate.assert_called_once_with("recorder")
 
+    def test_recorder_sends_both_transition_kinds(self):
+        self.sim.owned.return_value = True
+        self.sim.require_graph = Mock(return_value=RosGraph(online=True))
+        self.sim.require_localized = Mock()
+        self.sim.service = Mock(return_value={"success": True})
+        self.sim.recorder_dirty = False
+        self.sim.record("record_transition", 1)
+        self.sim.record("record_transition", 2)
+        self.assertEqual([entry.args for entry in self.sim.service.call_args_list], [
+            (RECORDER + "/record_transition", {"transition": 1, "has_pitch": False, "pitch": 0.0}),
+            (RECORDER + "/record_transition", {"transition": 2, "has_pitch": False, "pitch": 0.0}),
+        ])
+        self.assertTrue(self.sim.recorder_dirty)
+        self.assertEqual(self.sim.require_localized.call_count, 2)
+
+    def test_recorder_rejects_an_existing_route(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.sim.routes = self.sim.maps = Path(directory)
+            route = self.sim.routes / "existing.yaml"
+            route.write_text("original", encoding="utf-8")
+            (self.sim.maps / "map.pcd").touch()
+            self.sim.ensure_master = Mock(return_value=RosGraph(online=True))
+            self.sim.require_localized = Mock()
+            self.sim.spawn = Mock()
+            with self.assertRaisesRegex(RuntimeError, "另取文件名"):
+                self.sim.start("recorder", map_name="map.pcd", route_name=route.name)
+            self.assertEqual(route.read_text(), "original")
+            self.sim.spawn.assert_not_called()
+
+    def test_core_starts_hover_modes_only_with_a_staged_route(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.sim.routes = self.sim.maps = self.sim.output = Path(directory)
+            self.sim.paths = {"simulate": SCRIPTS.parent}
+            route = self.sim.routes / "flight.yaml"
+            route.write_text(OFFSET_ROUTE, encoding="utf-8")
+            (self.sim.maps / "map.pcd").touch()
+            self.sim.control_paths = {}
+            self.sim.control_route_hashes = {}
+            self.sim.grounded = Mock(return_value=True)
+            self.sim.pose = Mock(return_value=Point())
+            self.sim.require_localized = Mock()
+            graph = RosGraph(velocity_frame="LOCAL_NED")
+
+            def command(modes):
+                return self.sim.control_command("core", graph, "map.pcd", route.name, "0.35", "0.20",
+                                                avoidance_modes=modes)
+
+            no_hover = command(("off", "stage_avoidance", "off"))
+            self.assertFalse(any(arg.startswith("forward_obstacle_pause_config:=") for arg in no_hover))
+            with self.assertRaisesRegex(RuntimeError, "分界"):
+                command(("hover_only", "off", "off"))
+            with self.assertRaises(ValueError):
+                command(("off", "off", "stage_avoidance"))
+            points = yaml.safe_load(OFFSET_ROUTE)["waypoints"]
+            points[0]["stop"] = True
+            points[2].update(transition="start", stop=True)
+            points[3].update(transition="end")
+            points[4]["stop"] = True
+            route.write_text(yaml.safe_dump({"waypoints": points}), encoding="utf-8")
+            launch = command(("hover_only", "stage_avoidance", "hover_only"))
+            config = next(arg.split(":=", 1)[1] for arg in launch if arg.startswith("forward_obstacle_pause_config:="))
+            self.assertEqual(yaml.safe_load(Path(config).read_text())["forward_pause_modes"],
+                             {"climb": "hover_only", "roof_cruise": "stage_avoidance", "descend": "hover_only"})
+
     def test_control_uses_selected_route_start_and_speed(self):
         with tempfile.TemporaryDirectory() as directory:
             self.sim.routes = self.sim.maps = Path(directory)
@@ -217,12 +281,19 @@ py = data['map2d_origin_px_y'] - wp['y'] / data['map2d_scale_y']
 Path(output).write_text(f'{{px: {px}, py: {py}}}\n')
 """, encoding="utf-8")
 
-            folder, transform = convert_map(pcd, route, scripts, output)
+            map2d, waypoint_pixels = root / "map2d", root / "waypoints_pixel"
+            image, pixels, transform = convert_map(pcd, route, scripts, output, map2d, waypoint_pixels)
             self.assertEqual(transform, (0.02, 0.02, 100.0, 80.0, 0.0))
-            self.assertEqual(yaml.safe_load((folder / "stop_pixels.yaml").read_text()), [{"px": 150.0, "py": 30.0}])
+            self.assertEqual(image, map2d / "route.png")
+            self.assertEqual(pixels, waypoint_pixels / "route_pixel.yaml")
+            self.assertEqual(yaml.safe_load(pixels.read_text().strip()), {"px": 150.0, "py": 30.0})
             self.assertEqual(route.read_text(encoding="utf-8"), source)
             self.assertEqual(pcd.read_bytes(), b"selected PCD fixture")
-            self.assertTrue((folder / "map.png").is_file())
+            self.assertTrue(image.is_file())
+            with self.assertRaises(FileExistsError):
+                convert_map(pcd, route, scripts, output, map2d, waypoint_pixels)
+            self.assertTrue(image.is_file())
+            self.assertEqual(yaml.safe_load(pixels.read_text().strip()), {"px": 150.0, "py": 30.0})
 
 
 class CoreRouteTests(unittest.TestCase):
@@ -266,6 +337,55 @@ class CoreRouteTests(unittest.TestCase):
                 self.assertEqual(Path(defaults["waypoints"]).name, waypoint.name)
                 self.assertEqual(tuple(float(defaults[key]) for key in
                                        ("start_x", "start_y", "takeoff_altitude")), stops[0])
+
+
+class MetroLivoxScanTests(unittest.TestCase):
+    def test_snapshot_preserves_header_and_replaces_gazebo_synthetic_point_times(self):
+        from livox_ros_driver2.msg import CustomMsg, CustomPoint
+        from metro_sim2_livox_scan import publish_snapshot
+
+        stamp = rospy.Time(42, 50)
+        message = CustomMsg(timebase=9, point_num=2,
+                            points=[CustomPoint(x=1.0), CustomPoint(x=-2.0, offset_time=119995000)])
+        message.header.stamp = stamp
+        message.header.frame_id = "livox"
+        replies = []
+        publisher = SimpleNamespace(publish=replies.append)
+        message._connection_header = {"callerid": "/other"}
+        publish_snapshot(message, publisher)
+        self.assertEqual(replies, [])
+        message._connection_header = {"callerid": "/gazebo"}
+        publish_snapshot(message, publisher)
+        self.assertEqual(len(replies), 1)
+        scan = replies[0]
+        self.assertEqual(scan.header.stamp, stamp)
+        self.assertEqual(scan.header.frame_id, "livox")
+        self.assertEqual(scan.timebase, stamp.to_nsec())
+        self.assertEqual([(point.x, point.offset_time) for point in scan.points], [(1.0, 0), (-2.0, 0)])
+
+
+class StopActionAckTests(unittest.TestCase):
+    def test_only_valid_stop_requests_are_acknowledged_with_their_sequence(self):
+        from std_msgs.msg import String
+        from metro_sim_stop_action_ack import acknowledge_stop_action
+
+        replies = []
+        publisher = SimpleNamespace(publish=replies.append)
+        for data in (
+            "37,3,5,1,-40.0",
+            "18,4",
+            "19,3,4,2,-40.0",
+            "20,3,4,1,nan",
+            "-1,3,4,1,0",
+            "4294967296,3,4,1,0",
+            "21,0,4,1,0",
+            "22,3,-4,1,0",
+            "4294967295,1,0,0,0.0",
+            "0,1,0,0,0.0",
+        ):
+            acknowledge_stop_action(String(data), publisher)
+
+        self.assertEqual([message.data for message in replies], [37, 4294967295, 0])
 
 
 if __name__ == "__main__":

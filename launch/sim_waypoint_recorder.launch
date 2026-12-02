@@ -1,6 +1,5 @@
 <launch>
   <arg name="waypoints"/>
-  <arg name="resume" default="false"/>
   <arg name="interval" default="3.0"/>
 
   <rosparam ns="/indooruav_waypoint/waypoint_recorder">
@@ -9,13 +8,14 @@
       current_odometry: /Odometry_global
     services:
       record: /indooruav_controller/waypoint_recorder/record
+      record_transition: /indooruav_controller/waypoint_recorder/record_transition
       save: /indooruav_controller/waypoint_recorder/save
       clear: /indooruav_controller/waypoint_recorder/clear
       auto_record_start: /indooruav_controller/waypoint_recorder/auto_record_start
       auto_record_stop: /indooruav_controller/waypoint_recorder/auto_record_stop
   </rosparam>
   <param name="/indooruav_waypoint/waypoint_recorder/waypoints_file_path" value="$(arg waypoints)" type="str"/>
-  <param name="/indooruav_waypoint/waypoint_recorder/parameters/load_existing" value="$(arg resume)" type="bool"/>
+  <param name="/indooruav_waypoint/waypoint_recorder/parameters/load_existing" value="false" type="bool"/>
   <param name="/indooruav_waypoint/waypoint_recorder/parameters/auto_record_interval_s" value="$(arg interval)" type="double"/>
   <node pkg="indooruav_waypoint" type="waypoint_recorder_node" name="waypoint_recorder_node" output="screen"/>
 </launch>

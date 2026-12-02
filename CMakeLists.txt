@@ -161,6 +161,8 @@ include_directories(
 catkin_install_python(PROGRAMS
   scripts/lidar_transfer.py
   scripts/metro_sim2_core_bridge.py
+  scripts/metro_sim2_livox_scan.py
+  scripts/metro_sim_stop_action_ack.py
   scripts/sim_launcher_gui.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
