@@ -67,12 +67,13 @@ class Launcher:
         self.interval = tk.StringVar(value="3.0")
         self.speed_preferences = self.output.parent / ".cruise-speeds.yaml"
         try:
-            xy, z = load_cruise_speeds(self.speed_preferences)
+            xy, z, yaw = load_cruise_speeds(self.speed_preferences)
         except OSError as error:
             self.sim.log(f"读取巡航速度失败 · {error}")
-            xy, z = (default for _, _, default, _ in CRUISE_SPEED_FIELDS)
+            xy, z, yaw = (default for _, _, default, _, _ in CRUISE_SPEED_FIELDS)
         self.xy_speed = tk.StringVar(value=f"{xy:g}")
         self.z_speed = tk.StringVar(value=f"{z:g}")
+        self.yaw_speed = tk.StringVar(value=f"{yaw:g}")
         self.avoidance = tuple(tk.StringVar(value="关避障") for _ in STAGES)
         self.avoidance_fields = {key: tk.StringVar() for key, _, _ in FIELDS}
         self.avoidance_snapshot = None
@@ -220,7 +221,8 @@ class Launcher:
         speed.pack(fill="x")
         xy_entry = self.field(speed, "水平（m/s）", self.xy_speed, 0, 0)
         z_entry = self.field(speed, "升降（m/s）", self.z_speed, 0, 2)
-        for entry in (xy_entry, z_entry):
+        yaw_entry = self.field(speed, "航向角速度（°/s）", self.yaw_speed, 0, 4)
+        for entry in (xy_entry, z_entry, yaw_entry):
             entry.bind("<FocusOut>", self.persist_cruise_speeds)
             entry.bind("<Return>", self.persist_cruise_speeds)
         route = ttk.Frame(page)
@@ -235,7 +237,9 @@ class Launcher:
             group.columnconfigure(1, weight=1)
             self.process_row(group, owner, 0)
             for col, (label, action) in enumerate(actions):
-                self.button(group, label, lambda owner=owner, action=action: self.fly(owner, action), 1, col)
+                button = self.button(group, label, lambda owner=owner, action=action: self.fly(owner, action), 1, col)
+                if owner == "core" and action == "resume":
+                    self.resume_button = button
             if owner == "core":
                 self.return_button = self.button(group, "返航", lambda: self.fly("core", "return"), 1, 3)
                 self.return_button.state(["disabled"])
@@ -311,7 +315,7 @@ class Launcher:
 
     def persist_cruise_speeds(self, _event=None):
         try:
-            save_cruise_speeds(self.speed_preferences, self.xy_speed.get(), self.z_speed.get())
+            save_cruise_speeds(self.speed_preferences, self.xy_speed.get(), self.z_speed.get(), self.yaw_speed.get())
         except OSError as error:
             self.sim.log(f"保存巡航速度失败 · {error}")
 
@@ -325,7 +329,8 @@ class Launcher:
         if key in ("core", "tracker"):
             self.persist_cruise_speeds()
         options = dict(map_name=self.map.get(), route_name=self.route.get(),
-                       xy=self.xy_speed.get(), z=self.z_speed.get(), interval=self.interval.get())
+                       xy=self.xy_speed.get(), z=self.z_speed.get(), yaw=self.yaw_speed.get(),
+                       interval=self.interval.get())
         if key == "recorder":
             options["route_name"] = self.new_route.get()
         if key == "core":
@@ -479,6 +484,8 @@ class Launcher:
         self.submit("关闭仿真启动器", self.sim.close, lambda _: self.root.destroy())
 
     def update_core_status(self, graph, core):
+        return_paused = self.sim.core_return_paused(core)
+        returning = core is not None and core.data == "Return"
         if core is None:
             if not graph.online:
                 status = "ROS Master 未连接"
@@ -490,14 +497,17 @@ class Launcher:
                 status = "Core 未启动"
         else:
             state = core.data
-            status = f"{CORE_STATES.get(state, '未知状态')}（{state}）"
-            if state == "Cruise":
+            status = "返航暂停（Paused）" if return_paused else f"{CORE_STATES.get(state, '未知状态')}（{state}）"
+            if state in ("Cruise", "Return"):
                 stage = self.sim.core_cruise_stage(graph)
                 status += f" · {CRUISE_STAGES.get(stage, '航段未报告')}"
         self.core_status.set(status)
         avoidance = self.sim.forward_avoidance_status(graph, core)
-        self.forward_avoidance.set(f"前向避障 · {avoidance}")
+        label = "返航避障" if returning or return_paused else "前向避障"
+        self.forward_avoidance.set(f"{label} · {avoidance}")
         can_return = core is not None and core.data == "Paused" and self.sim.owned("core")
+        self.resume_button.state(["disabled"] if return_paused else ["!disabled"])
+        self.return_button.configure(text="继续返航" if return_paused else "返航")
         self.return_button.state(["!disabled"] if can_return else ["disabled"])
 
     def update_status(self):

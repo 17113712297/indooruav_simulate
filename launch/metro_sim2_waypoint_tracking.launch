@@ -4,6 +4,7 @@
   <arg name="waypoints" default="$(find indooruav_waypoint)/waypoints/fangz1.yaml"/>
   <arg name="xy_speed" default="0.35"/>
   <arg name="z_speed" default="0.20"/>
+  <arg name="yaw_speed_dps" default=""/>
   <arg name="takeoff_altitude" default="2.274"/>
   <arg name="start_x" default="0.106"/>
   <arg name="start_y" default="0.060"/>
@@ -20,6 +21,8 @@
   <param name="/indooruav_waypoint/waypoint_tracker/parameters/autostart" value="false"/>
   <param name="/indooruav_waypoint/waypoint_tracker/parameters/xy_speed_mps" value="$(arg xy_speed)" type="double"/>
   <param name="/indooruav_waypoint/waypoint_tracker/parameters/z_speed_mps" value="$(arg z_speed)" type="double"/>
+  <param if="$(eval arg('yaw_speed_dps') != '')"
+         name="/indooruav_waypoint/waypoint_tracker/parameters/yaw_speed_dps" value="$(arg yaw_speed_dps)" type="double"/>
   <param name="/indooruav_waypoint/waypoint_tracker/services/cruise_complete" value="$(arg cruise_complete_service)"/>
   <param name="/indooruav_waypoint/waypoint_tracker/services/return_complete" value="$(arg return_complete_service)"/>
 

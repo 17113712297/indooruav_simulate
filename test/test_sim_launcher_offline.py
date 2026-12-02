@@ -129,6 +129,80 @@ class LauncherTests(unittest.TestCase):
         self.sim.receive(cruise, "core")
         self.assertIn("观测不可用", self.sim.forward_avoidance_status(RosGraph(), cruise))
 
+    def test_return_stage_and_obstacle_pause_have_return_context(self):
+        from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+        from std_msgs.msg import String
+        from sim_launcher_gui import Launcher
+
+        topic = "/indooruav/avoidance/forward_pause/status"
+        graph = RosGraph(online=True, publishers={
+            CORE + "/state": ["/indooruav_core"], CORE + "/cruise_stage": ["/indooruav_core"],
+            topic: ["/forward_obstacle_pause"],
+        })
+        self.sim.owned.return_value = True
+        gui = Launcher.__new__(Launcher)
+        gui.sim = self.sim
+        gui.core_status = Mock()
+        gui.forward_avoidance = Mock()
+        gui.resume_button = Mock()
+        gui.return_button = Mock()
+        returning, paused = String("Return"), String("Paused")
+        self.sim.receive(Clock(rospy.Time(10)), "clock")
+        self.sim.receive(returning, "core")
+        self.sim.receive(String("ROOF_CRUISE"), "core_stage")
+
+        def diagnostic(reason, direction, valid, source="none"):
+            message = DiagnosticArray(status=[DiagnosticStatus(
+                name="indooruav_avoidance/forward_pause", hardware_id="/forward_obstacle_pause",
+                message=reason, values=[KeyValue("direction", direction), KeyValue("observation_valid", valid),
+                                        KeyValue("obstacle_source", source)])])
+            message.header.stamp = rospy.Time(10)
+            self.sim.receive(message, "forward_pause")
+
+        diagnostic("no_forward_hit_in_scan", "forward", "true")
+        self.assertIn("观测不可用", self.sim.forward_avoidance_status(graph, returning))
+        diagnostic("no_forward_hit_in_scan", "return", "true")
+        gui.update_core_status(graph, returning)
+        gui.core_status.set.assert_called_with("返航中（Return） · 车顶巡航")
+        gui.forward_avoidance.set.assert_called_with("返航避障 · 当前观测未命中障碍")
+        self.sim.receive(paused, "core")
+        diagnostic("forward_obstacle_pause_accepted", "forward", "true", "live")
+        self.assertIn("未记录障碍触发", self.sim.forward_avoidance_status(graph, paused))
+        diagnostic("inactive", "return", "false", "memory")
+        gui.update_core_status(graph, paused)
+        gui.core_status.set.assert_called_with("返航暂停（Paused）")
+        gui.forward_avoidance.set.assert_called_with("返航避障 · 因障碍暂停 · 触发依据为已记忆障碍；当前障碍未确认")
+        gui.resume_button.state.assert_called_with(["disabled"])
+        gui.return_button.state.assert_called_with(["!disabled"])
+        gui.return_button.configure.assert_called_with(text="继续返航")
+
+        self.sim.receive(String("Cruise"), "core")
+        self.sim.receive(paused, "core")
+        gui.update_core_status(graph, paused)
+        gui.resume_button.state.assert_called_with(["!disabled"])
+        gui.return_button.configure.assert_called_with(text="返航")
+        self.assertIn("未记录障碍触发", self.sim.forward_avoidance_status(graph, paused))
+
+    def test_reconnected_launcher_can_only_continue_return_via_return_service(self):
+        from std_msgs.msg import String
+
+        prefix = "/indooruav_core/state_machine_event/"
+        graph = RosGraph(services={prefix + action: ["/indooruav_core"] for action in ("resume", "return")})
+        self.sim.require_graph = Mock(return_value=graph)
+        self.sim.require_control = Mock()
+        self.sim.core_state = Mock(return_value=String("Paused"))
+        self.sim.control_paths = {"core": ("metro_sim2.pcd", "route.yaml", .35, .2)}
+        self.sim.require_localized = Mock()
+        self.sim.offboard = Mock(return_value=True)
+        self.sim.service = Mock()
+        self.sim.receive(String("Paused"), "core")
+        self.sim.receive(String('{"state":"PAUSED","index":5,"reverse":true}'), "tracker")
+        with self.assertRaisesRegex(RuntimeError, "继续返航"):
+            self.sim.flight_action("core", "resume")
+        self.sim.service.assert_not_called()
+        self.sim.flight_action("core", "return")
+        self.sim.service.assert_called_once_with(prefix + "return", timeout=10)
+
     def test_return_uses_the_core_service_only_while_paused(self):
         from std_msgs.msg import String
 
@@ -517,6 +591,14 @@ class LauncherTests(unittest.TestCase):
             self.assertIn("xy_speed:=0.44", command)
             self.assertIn("z_speed:=0.18", command)
             self.sim.require_localized.assert_called_once()
+            self.assertIn("yaw_speed_dps:=10.0", command)
+            for key in ("core", "tracker"):
+                with self.subTest(key=key):
+                    graph = RosGraph(velocity_frame="LOCAL_NED")
+                    command = self.sim.control_command(key, graph, "map.pcd", route.name, "0.44", "0.18", yaw="17.5")
+                    self.assertIn("yaw_speed_dps:=17.5", command)
+                    with self.assertRaisesRegex(ValueError, "航向角速度"):
+                        self.sim.control_command(key, graph, "map.pcd", route.name, "0.44", "0.18", yaw="31")
             graph = RosGraph(nodes={"/controller_simulate_node"}, velocity_frame="LOCAL_NED")
             with self.assertRaises(RuntimeError):
                 self.sim.control_command("tracker", graph, "map.pcd", route.name, "0.44", "0.18")
@@ -737,13 +819,15 @@ class CruiseSpeedPreferencesTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ".cruise-speeds.yaml"
-            self.assertEqual(load_cruise_speeds(path), (0.35, 0.20))
-            save_cruise_speeds(path, "0.82", "0.47")
-            self.assertEqual(load_cruise_speeds(path), (0.82, 0.47))
-            save_cruise_speeds(path, "0.", "0.40")
-            self.assertEqual(load_cruise_speeds(path), (0.82, 0.40))
-            save_cruise_speeds(path, "1.1", "NaN")
-            self.assertEqual(load_cruise_speeds(path), (0.82, 0.40))
+            self.assertEqual(load_cruise_speeds(path), (0.35, 0.20, 10.0))
+            path.write_text("xy: 0.82\nz: 0.47\n")
+            self.assertEqual(load_cruise_speeds(path), (0.82, 0.47, 10.0))
+            save_cruise_speeds(path, "0.82", "0.47", "17.5")
+            self.assertEqual(load_cruise_speeds(path), (0.82, 0.47, 17.5))
+            save_cruise_speeds(path, "0.", "0.40", "0.5")
+            self.assertEqual(load_cruise_speeds(path), (0.82, 0.40, 17.5))
+            save_cruise_speeds(path, "1.1", "NaN", "NaN")
+            self.assertEqual(load_cruise_speeds(path), (0.82, 0.40, 17.5))
 
 
 class MetroVisualizationTests(unittest.TestCase):

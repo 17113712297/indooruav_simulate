@@ -3,6 +3,7 @@
   <arg name="waypoints" default="$(find indooruav_waypoint)/waypoints/fangz1.yaml"/>
   <arg name="xy_speed" default="0.35"/>
   <arg name="z_speed" default="0.20"/>
+  <arg name="yaw_speed_dps" default=""/>
   <arg name="takeoff_altitude" default="2.274"/>
   <arg name="start_x" default="0.106"/>
   <arg name="start_y" default="0.060"/>
@@ -25,6 +26,8 @@
 
   <include file="$(find indooruav_core)/launch/bringup_indooruav_core.launch"/>
   <rosparam command="load" file="$(arg config)"/>
+  <param if="$(eval arg('yaw_speed_dps') != '')"
+         name="/indooruav_waypoint/waypoint_tracker/parameters/yaw_speed_dps" value="$(arg yaw_speed_dps)" type="double"/>
 
   <group if="$(eval arg('forward_obstacle_pause_config') != '')">
     <param name="/indooruav_waypoint/waypoint_tracker/publish_memory_route" value="true" type="bool"/>

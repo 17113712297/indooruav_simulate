@@ -40,6 +40,7 @@ MAVROS = "/solo_0/mavros"
 CONTROLLER = "/indooruav_controller/controller_simulate"
 TRACKER = "/indooruav_controller/waypoint_tracker"
 CORE = "/indooruav_core/state_machine"
+TRACKING_DIRECTIONS = {"Cruise": "forward", "Return": "return"}
 FORWARD_PAUSE_STATUS = "/indooruav/avoidance/forward_pause/status"
 OBSTACLE_SOURCES = {"live": "实时点云", "memory": "已记忆障碍"}
 OBSTACLE_REASONS = {"forward_obstacle", "forward_obstacle_pause_accepted", "forward_obstacle_pause_failed"}
@@ -50,8 +51,10 @@ CONTROL = ("manual", "tracker", "core", "core_controller")
 SETPOINTS = (MAVROS + "/setpoint_velocity/cmd_vel", MAVROS + "/setpoint_raw/local")
 DEFAULT_ROUTE = "fangz1.yaml"
 DEFAULT_MAP = "metro_sim2.pcd"
-CRUISE_SPEED_FIELDS = (("xy", "水平巡航速度（m/s）", 0.35, 1.0),
-                       ("z", "升降巡航速度（m/s）", 0.20, 0.5))
+DEFAULT_YAW_SPEED_DPS = 10.0
+CRUISE_SPEED_FIELDS = (("xy", "水平巡航速度（m/s）", 0.35, 0.05, 1.0),
+                       ("z", "升降巡航速度（m/s）", 0.20, 0.05, 0.5),
+                       ("yaw", "航向角速度（°/s）", DEFAULT_YAW_SPEED_DPS, 1.0, 30.0))
 FRESH_POSE = 0.5
 LABELS = {
     "master": "ROS Master", "world": "Gazebo / PX4 SITL", "mavros": "MAVROS",
@@ -133,12 +136,12 @@ def bounded(value, label, low, high):
 
 def cruise_speed_values(values, defaults):
     result = []
-    for (key, label, _, maximum), fallback in zip(CRUISE_SPEED_FIELDS, defaults):
+    for (key, label, _, minimum, maximum), fallback in zip(CRUISE_SPEED_FIELDS, defaults):
         value = values.get(key)
         try:
             if isinstance(value, bool):
                 raise ValueError
-            result.append(bounded(value, label, 0.05, maximum))
+            result.append(bounded(value, label, minimum, maximum))
         except (TypeError, ValueError, OverflowError):
             result.append(fallback)
     return tuple(result)
@@ -149,19 +152,19 @@ def load_cruise_speeds(path):
         values = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, UnicodeError, yaml.YAMLError):
         values = None
-    defaults = tuple(default for _, _, default, _ in CRUISE_SPEED_FIELDS)
+    defaults = tuple(default for _, _, default, _, _ in CRUISE_SPEED_FIELDS)
     return cruise_speed_values(values if isinstance(values, dict) else {}, defaults)
 
 
-def save_cruise_speeds(path, xy, z):
+def save_cruise_speeds(path, xy, z, yaw):
     previous = load_cruise_speeds(path)
-    speeds = cruise_speed_values({"xy": xy, "z": z}, previous)
+    speeds = cruise_speed_values({"xy": xy, "z": z, "yaw": yaw}, previous)
     if speeds == previous:
         return
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
         pending = Path(file.name)
         try:
-            yaml.safe_dump({"xy": speeds[0], "z": speeds[1]}, file, sort_keys=False)
+            yaml.safe_dump(dict(zip(("xy", "z", "yaw"), speeds)), file, sort_keys=False)
             file.flush()
             pending.replace(path)
         finally:
@@ -544,11 +547,15 @@ class Simulator:
             if key == "core":
                 previous_core = self.samples.get("core")
                 previous_state = previous_core[0].data if previous_core else None
-                if previous_state == "Cruise" and message.data != "Cruise":
-                    self.samples.pop("core_stage", None)
-                if message.data != previous_state and message.data != "Paused":
-                    self.samples.pop("obstacle_pause", None)
-                    self.samples.pop("forward_pause", None)
+                if message.data != previous_state:
+                    if previous_state in TRACKING_DIRECTIONS:
+                        self.samples.pop("core_stage", None)
+                    if message.data == "Paused":
+                        if previous_state in TRACKING_DIRECTIONS:
+                            self.samples["paused_direction"] = TRACKING_DIRECTIONS[previous_state], now
+                    else:
+                        for sample in ("paused_direction", "obstacle_pause", "forward_pause"):
+                            self.samples.pop(sample, None)
             if key == "forward_pause":
                 diagnostic, fields = self.forward_diagnostic(message)
                 core = self.samples.get("core")
@@ -556,7 +563,11 @@ class Simulator:
                     phase = core[0].data
                     reason = diagnostic.message
                     source = fields.get("obstacle_source")
-                    if ((reason == "forward_obstacle_pause_accepted" and phase in ("Cruise", "Paused"))
+                    direction = TRACKING_DIRECTIONS.get(phase)
+                    if phase == "Paused":
+                        direction = self._paused_direction_locked(now) or "forward"
+                    if direction == fields.get("direction", "forward") and (
+                            reason == "forward_obstacle_pause_accepted"
                             or (reason == "inactive" and phase == "Paused" and source in OBSTACLE_SOURCES)):
                         self.samples["obstacle_pause"] = OBSTACLE_SOURCES.get(source, "障碍检测"), now
             self.samples[key] = message, now
@@ -609,9 +620,34 @@ class Simulator:
         with self.samples_lock:
             state = self.samples.get("core")
             stage = self.samples.get("core_stage")
-            if state and state[0].data == "Cruise" and stage and stage[0].data != "NONE":
+            if state and state[0].data in TRACKING_DIRECTIONS and stage and stage[0].data != "NONE":
                 return stage[0].data
         return None
+
+    def _paused_direction_locked(self, now):
+        previous = self.samples.get("paused_direction")
+        if previous is not None:
+            return previous[0]
+        # This launcher may have connected after Core already entered Paused.
+        message, _ = self._sample_locked("tracker", now, None, 3.0)
+        if message is not None:
+            try:
+                status = json.loads(message.data)
+            except json.JSONDecodeError:
+                return None
+            if isinstance(status, dict) and status.get("state") == "PAUSED":
+                reverse = status.get("reverse")
+                if reverse is True:
+                    return "return"
+                if reverse is False:
+                    return "forward"
+        return None
+
+    def core_return_paused(self, core):
+        if core is None or core.data != "Paused":
+            return False
+        with self.samples_lock:
+            return self._paused_direction_locked(time.monotonic()) == "return"
 
     @staticmethod
     def forward_diagnostic(message):
@@ -622,7 +658,7 @@ class Simulator:
         return None, {}
 
     def forward_avoidance_status(self, graph, core):
-        if core is None or core.data not in ("Cruise", "Paused"):
+        if core is None or core.data not in (*TRACKING_DIRECTIONS, "Paused"):
             return "未在巡航"
         if core.data == "Paused":
             source = self.sample("obstacle_pause", None, math.inf)
@@ -632,7 +668,7 @@ class Simulator:
         if not graph.publishers.get(FORWARD_PAUSE_STATUS):
             return "观测不可用 · 检测器未发布"
         report, fields = self.forward_diagnostic(self.sample("forward_pause", .75, .75))
-        if report is None:
+        if report is None or fields.get("direction", "forward") != TRACKING_DIRECTIONS[core.data]:
             return "观测不可用 · 等待新鲜诊断"
         reason = report.message
         if reason == "forward_stage_off":
@@ -837,8 +873,8 @@ class Simulator:
         save_shared_settings(self.avoidance_path, settings, snapshot)
         return self.load_avoidance()
 
-    def start(self, key, *, map_name="", route_name="", xy="0.35", z="0.20", interval="3",
-              avoidance_settings=None):
+    def start(self, key, *, map_name="", route_name="", xy="0.35", z="0.20", yaw=DEFAULT_YAW_SPEED_DPS,
+              interval="3", avoidance_settings=None):
         if key == "master":
             self.ensure_master()
             return
@@ -895,10 +931,11 @@ class Simulator:
             self.recorder_dirty = False
             self.recorder_auto = False
         else:
-            command = self.control_command(key, graph, map_name, route_name, xy, z, avoidance_settings=avoidance_settings)
+            command = self.control_command(key, graph, map_name, route_name, xy, z, yaw=yaw,
+                                           avoidance_settings=avoidance_settings)
         if key == "core":
             with self.samples_lock:
-                for sample in ("core", "core_stage", "forward_pause", "obstacle_pause"):
+                for sample in ("core", "core_stage", "tracker", "forward_pause", "obstacle_pause", "paused_direction"):
                     self.samples.pop(sample, None)
         if key in ("world", "mavros"):
             with self.samples_lock:
@@ -934,7 +971,8 @@ class Simulator:
             self.terminate(key)
             raise RuntimeError("航点录制服务未就绪")
 
-    def control_command(self, key, graph, map_name, route_name, xy, z, *, avoidance_settings=None):
+    def control_command(self, key, graph, map_name, route_name, xy, z, *, yaw=DEFAULT_YAW_SPEED_DPS,
+                        avoidance_settings=None):
         if self.flight_conflicts(graph, None):
             raise RuntimeError("手动、独立跟踪与 Core 共用控制器。先关闭已有控制入口")
         if not self.grounded() or self.pose("px4_pose") is None:
@@ -963,8 +1001,10 @@ class Simulator:
             raise RuntimeError("航线的 map3d_name 与正在使用的 PCD 不一致")
         x, y, altitude = route_stops(route)[0]
         altitude = bounded(altitude, "首停留点高度（米）", 0.3, 10.0)
-        horizontal, vertical = (bounded(value, label, 0.05, maximum)
-                                for value, (_, label, _, maximum) in zip((xy, z), CRUISE_SPEED_FIELDS))
+        horizontal, vertical, yaw_speed = (
+            bounded(value, label, minimum, maximum)
+            for value, (_, label, _, minimum, maximum) in zip((xy, z, yaw), CRUISE_SPEED_FIELDS)
+        )
         launch_file = "metro_sim2_core.launch" if key == "core" else "metro_sim2_waypoint_tracking.launch"
         command = ["roslaunch", "indooruav_simulate", launch_file]
         if key == "core":
@@ -982,7 +1022,8 @@ class Simulator:
         self.control_paths[key] = pcd.name, route.name, horizontal, vertical
         self.control_route_hashes[key] = hashlib.sha256(route.read_bytes()).digest()
         return command + [f"waypoints:={route}", f"xy_speed:={horizontal}", f"z_speed:={vertical}",
-                          f"start_x:={x}", f"start_y:={y}", f"takeoff_altitude:={altitude}"]
+                          f"yaw_speed_dps:={yaw_speed}", f"start_x:={x}", f"start_y:={y}",
+                          f"takeoff_altitude:={altitude}"]
 
     def service(self, name, request=None, timeout=8):
         env = os.environ if name == "/slam_reloc_check" else self.environment()
@@ -1076,6 +1117,8 @@ class Simulator:
             expected = {"mission": "Await", "pause": "Cruise", "resume": "Paused", "return": "Paused"}[action]
             if phase is None or phase.data != expected:
                 raise RuntimeError(f"Core 未处于 {expected}")
+            if action == "resume" and self.core_return_paused(phase):
+                raise RuntimeError("返航已暂停，请使用「继续返航」")
             if action in ("resume", "return"):
                 if not self.offboard():
                     raise RuntimeError("等待新鲜的 PX4 OFFBOARD 反馈")
