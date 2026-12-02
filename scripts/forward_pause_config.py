@@ -11,6 +11,8 @@ import yaml
 STAGES = ("climb", "roof_cruise", "descend")
 MODES = ("off", "hover_only", "stage_avoidance")
 MODE_KEY = "forward_pause_modes"
+VISUALIZATION_KEY = "forward_pause_visualization"
+VISUALIZATION_FIELDS = ("live_points", "remembered_points", "route_corridor", "inflated_body")
 FIELDS = (
     ("forward_pause_forward_margin_m", "前向余量（m）", 0.0),
     ("forward_pause_side_margin_m", "侧向余量（m）", 0.33),
@@ -43,6 +45,16 @@ def validate_settings(values):
     return settings
 
 
+def visualization_settings(values):
+    configured = values.get(VISUALIZATION_KEY, {})
+    if not isinstance(configured, dict):
+        raise ValueError("避障可视化配置需要 YAML 映射")
+    flags = {key: configured.get(key, True) for key in VISUALIZATION_FIELDS}
+    if any(not isinstance(value, bool) for value in flags.values()):
+        raise ValueError("避障可视化开关应为 true 或 false")
+    return flags
+
+
 def load_shared_settings(path):
     snapshot = path.read_bytes()
     try:
@@ -51,13 +63,16 @@ def load_shared_settings(path):
         raise ValueError(f"无法读取避障 YAML {path} · {error}") from None
     if not isinstance(document, dict):
         raise ValueError(f"避障配置 {path} 需要 YAML 映射")
-    return validate_settings(document), snapshot
+    settings = validate_settings(document)
+    settings[VISUALIZATION_KEY] = visualization_settings(document)
+    return settings, snapshot
 
 
 def simulation_settings(template, settings):
     config = yaml.safe_load(template.read_text(encoding="utf-8"))
     values = validate_settings(settings)
     config.update(values)
+    config[VISUALIZATION_KEY] = visualization_settings(settings)
     stop = max(config["risk_action_distance_m"],
                config["risk_speed_bound_mps"] * config["risk_latency_s"] + config["risk_braking_distance_m"])
     stop += config["forward_pause_forward_margin_m"]

@@ -49,12 +49,15 @@ CONTROL = ("manual", "tracker", "core", "core_controller")
 SETPOINTS = (MAVROS + "/setpoint_velocity/cmd_vel", MAVROS + "/setpoint_raw/local")
 DEFAULT_ROUTE = "fangz1.yaml"
 DEFAULT_MAP = "metro_sim2.pcd"
+CRUISE_SPEED_FIELDS = (("xy", "水平巡航速度（m/s）", 0.35, 1.0),
+                       ("z", "升降巡航速度（m/s）", 0.20, 0.5))
 FRESH_POSE = 0.5
 LABELS = {
     "master": "ROS Master", "world": "Gazebo / PX4 SITL", "mavros": "MAVROS",
     "relay": "雷达 / IMU 桥接", "mapping": "建图", "localize": "定位",
     "recorder": "航点录制", "tracker": "独立跟踪", "core": "Core 任务", "manual": "手动控制",
     "core_controller": "Core 仿真控制器",
+    "visualization": "避障可视化",
 }
 NODES = {
     "world": {"/gazebo", "/gazebo_gui", "/solo_0/sitl_0"},
@@ -66,6 +69,7 @@ NODES = {
     "tracker": {"/waypoint_tracker_node"},
     "core": {"/indooruav_core", "/metro_sim2_core_bridge"},
     "core_controller": set(),
+    "visualization": {"/metro_avoidance_rviz"},
     "manual": {"/controller_simulate_node"},
 }
 DEPENDENTS = {
@@ -124,6 +128,43 @@ def bounded(value, label, low, high):
     if not math.isfinite(number) or not low <= number <= high:
         raise ValueError(f"{label}应在 {low}–{high} 之间")
     return number
+
+
+def cruise_speed_values(values, defaults):
+    result = []
+    for (key, label, _, maximum), fallback in zip(CRUISE_SPEED_FIELDS, defaults):
+        value = values.get(key)
+        try:
+            if isinstance(value, bool):
+                raise ValueError
+            result.append(bounded(value, label, 0.05, maximum))
+        except (TypeError, ValueError, OverflowError):
+            result.append(fallback)
+    return tuple(result)
+
+
+def load_cruise_speeds(path):
+    try:
+        values = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, UnicodeError, yaml.YAMLError):
+        values = None
+    defaults = tuple(default for _, _, default, _ in CRUISE_SPEED_FIELDS)
+    return cruise_speed_values(values if isinstance(values, dict) else {}, defaults)
+
+
+def save_cruise_speeds(path, xy, z):
+    previous = load_cruise_speeds(path)
+    speeds = cruise_speed_values({"xy": xy, "z": z}, previous)
+    if speeds == previous:
+        return
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        pending = Path(file.name)
+        try:
+            yaml.safe_dump({"xy": speeds[0], "z": speeds[1]}, file, sort_keys=False)
+            file.flush()
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 def child_environment(workspace, px4, driver):
@@ -760,7 +801,10 @@ class Simulator:
             raise RuntimeError("请先启动 ROS Master")
         if self.active(key, graph):
             raise RuntimeError(f"{LABELS[key]}已经运行，现有进程继续保留")
-        if key == "world":
+        if key == "visualization":
+            config = self.paths["simulate"] / "config/metro_avoidance.rviz"
+            command = ["rosrun", "rviz", "rviz", "-d", str(config), "__name:=metro_avoidance_rviz"]
+        elif key == "world":
             if (self.flight_conflicts(graph, None) or self.active("mavros", graph)
                     or "/gazebo/get_world_properties" in graph.services):
                 raise RuntimeError("发现已有 PX4 或飞行控制节点。先在原终端检查它们")
@@ -873,14 +917,13 @@ class Simulator:
             raise RuntimeError("航线的 map3d_name 与正在使用的 PCD 不一致")
         x, y, altitude = route_stops(route)[0]
         altitude = bounded(altitude, "首停留点高度（米）", 0.3, 10.0)
-        horizontal = bounded(xy, "水平巡航速度（m/s）", 0.05, 1.0)
-        vertical = bounded(z, "升降巡航速度（m/s）", 0.05, 0.5)
+        horizontal, vertical = (bounded(value, label, 0.05, maximum)
+                                for value, (_, label, _, maximum) in zip((xy, z), CRUISE_SPEED_FIELDS))
         launch_file = "metro_sim2_core.launch" if key == "core" else "metro_sim2_waypoint_tracking.launch"
         command = ["roslaunch", "indooruav_simulate", launch_file]
         if key == "core":
-            if avoidance_settings is None:
-                avoidance_settings, _ = self.load_avoidance()
-            config = simulation_settings(self.avoidance_template, avoidance_settings)
+            shared, _ = self.load_avoidance()
+            config = simulation_settings(self.avoidance_template, {**shared, **(avoidance_settings or {})})
             avoidance_modes = config[MODE_KEY].values()
             if "hover_only" in avoidance_modes:
                 validate_staged_route(source)
@@ -1084,7 +1127,7 @@ class Simulator:
         # inherited at exec even if they outlive the roslaunch leader.
         if process.poll() is None:
             process.send_signal(signal.SIGINT)
-            self.wait_for_processes(key, process, 10)
+            self.wait_for_processes(key, process, 1 if key == "visualization" else 10)
         for sig, timeout in ((signal.SIGTERM, 3), (signal.SIGKILL, 2)):
             remaining = list(self.managed_processes(key))
             if not remaining:
@@ -1139,6 +1182,9 @@ class Simulator:
             if key == "master" and self.read_graph().online:
                 raise RuntimeError("外部 ROS Master 由原终端管理")
             raise RuntimeError("该进程不是本窗口启动的")
+        if key == "visualization":
+            self.terminate(key)
+            return
         if key == "master":
             for dependent in LABELS:
                 if dependent != "master" and self.owned(dependent):
@@ -1188,7 +1234,7 @@ class Simulator:
                 self.terminate("recorder")
             else:
                 self.stop("recorder")
-        for key in keys[1:]:
+        for key in ("visualization", *keys[1:]):
             if self.owned(key):
                 self.terminate(key)
 

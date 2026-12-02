@@ -619,6 +619,57 @@ class MetroLivoxScanTests(unittest.TestCase):
         self.assertEqual([(point.x, point.offset_time) for point in scan.points], [(1.0, 0), (-2.0, 0)])
 
 
+class CruiseSpeedPreferencesTests(unittest.TestCase):
+    def test_new_launcher_recovers_last_valid_speeds(self):
+        from sim_launcher_runtime import load_cruise_speeds, save_cruise_speeds
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".cruise-speeds.yaml"
+            self.assertEqual(load_cruise_speeds(path), (0.35, 0.20))
+            save_cruise_speeds(path, "0.82", "0.47")
+            self.assertEqual(load_cruise_speeds(path), (0.82, 0.47))
+            save_cruise_speeds(path, "0.", "0.40")
+            self.assertEqual(load_cruise_speeds(path), (0.82, 0.40))
+            save_cruise_speeds(path, "1.1", "NaN")
+            self.assertEqual(load_cruise_speeds(path), (0.82, 0.40))
+
+
+class MetroVisualizationTests(unittest.TestCase):
+    def test_standalone_view_shows_the_five_requested_topics(self):
+        config = yaml.safe_load((SCRIPTS.parent / "config/metro_avoidance.rviz").read_text())
+        manager = config["Visualization Manager"]
+        self.assertEqual(manager["Global Options"]["Fixed Frame"], "map")
+        displays = {item.get("Topic", item.get("Marker Topic")): item for item in manager["Displays"]}
+        self.assertEqual(set(displays), {
+            "/body_cloud",
+            "/indooruav/avoidance/forward_pause/obstacle_points",
+            "/indooruav/avoidance/forward_pause/remembered_obstacles",
+            "/indooruav/avoidance/forward_pause/route_corridor",
+            "/indooruav/avoidance/forward_pause/inflated_body",
+        })
+        for topic, display in displays.items():
+            expected = "rviz/Marker" if topic.endswith(("route_corridor", "inflated_body")) else "rviz/PointCloud2"
+            self.assertEqual(display["Class"], expected)
+            self.assertTrue(display["Enabled"])
+
+    def test_viewer_has_separate_node_name_and_stops_without_flight_checks(self):
+        sim = Simulator.__new__(Simulator)
+        sim.paths = {"simulate": SCRIPTS.parent}
+        sim.read_graph = Mock(return_value=RosGraph(online=True, nodes={"/rviz"}))
+        sim.owned = Mock(return_value=False)
+        sim.spawn = Mock()
+        sim.start("visualization")
+        key, command = sim.spawn.call_args.args
+        self.assertEqual(key, "visualization")
+        self.assertEqual(command[-1], "__name:=metro_avoidance_rviz")
+        sim.owned.return_value = True
+        sim.terminate = Mock()
+        sim.require_graph = Mock(side_effect=AssertionError("viewer stop must not depend on ROS"))
+        sim.require_grounded_for_shutdown = Mock(side_effect=AssertionError("viewer stop must not check landing"))
+        sim.stop("visualization")
+        sim.terminate.assert_called_once_with("visualization")
+
+
 class SharedAvoidanceConfigTests(unittest.TestCase):
     shared = ("# 配置说明\n"
               "forward_pause_modes:\n  climb: \"off\"  # 爬升\n  roof_cruise: hover_only\n  descend: \"off\"\n"
@@ -640,6 +691,18 @@ class SharedAvoidanceConfigTests(unittest.TestCase):
             self.assertEqual(result["sensor_frame"], "livox")
             self.assertEqual(result["risk_latency_s"], 0.5)
             self.assertEqual(result["max_source_age_s"], 1.2)
+
+    def test_visualization_flags_are_copied_from_shared_config(self):
+        from forward_pause_config import load_shared_settings, simulation_settings
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "spatial_observation.yaml"
+            path.write_text(self.shared + "forward_pause_visualization:\n  route_corridor: false\n", encoding="utf-8")
+            settings, _ = load_shared_settings(path)
+            result = simulation_settings(SCRIPTS.parent / "config/metro_sim2_forward_pause.yaml", settings)
+            self.assertEqual(result["forward_pause_visualization"], {
+                "live_points": True, "remembered_points": True, "route_corridor": False, "inflated_body": True,
+            })
 
     def test_save_preserves_comments_and_rejects_concurrent_edit(self):
         from forward_pause_config import load_shared_settings, save_shared_settings

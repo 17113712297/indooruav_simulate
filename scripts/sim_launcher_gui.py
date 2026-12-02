@@ -21,7 +21,8 @@ from indooruav_msgs.srv import RecordWaypointTransitionRequest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from forward_pause_config import FIELDS, MODE_KEY, STAGES
 from sim_launcher_runtime import (
-    DEFAULT_MAP, DEFAULT_ROUTE, LABELS, Simulator, bounded, convert_map, map_products,
+    CRUISE_SPEED_FIELDS, DEFAULT_MAP, DEFAULT_ROUTE, LABELS, Simulator, bounded, convert_map,
+    load_cruise_speeds, map_products, save_cruise_speeds,
 )
 
 
@@ -64,8 +65,14 @@ class Launcher:
         self.route = tk.StringVar(value=DEFAULT_ROUTE)
         self.new_route = tk.StringVar(value=strftime("sim_%Y%m%d_%H%M%S"))
         self.interval = tk.StringVar(value="3.0")
-        self.xy_speed = tk.StringVar(value="0.35")
-        self.z_speed = tk.StringVar(value="0.20")
+        self.speed_preferences = self.output.parent / ".cruise-speeds.yaml"
+        try:
+            xy, z = load_cruise_speeds(self.speed_preferences)
+        except OSError as error:
+            self.sim.log(f"读取巡航速度失败 · {error}")
+            xy, z = (default for _, _, default, _ in CRUISE_SPEED_FIELDS)
+        self.xy_speed = tk.StringVar(value=f"{xy:g}")
+        self.z_speed = tk.StringVar(value=f"{z:g}")
         self.avoidance = tuple(tk.StringVar(value="关避障") for _ in STAGES)
         self.avoidance_fields = {key: tk.StringVar() for key, _, _ in FIELDS}
         self.avoidance_snapshot = None
@@ -107,8 +114,9 @@ class Launcher:
     @staticmethod
     def field(frame, title, variable, row, column, width=11):
         ttk.Label(frame, text=title).grid(row=row, column=column, sticky="w", padx=4)
-        ttk.Entry(frame, textvariable=variable, width=width).grid(row=row, column=column + 1,
-                                                                  sticky="ew", padx=4, pady=3)
+        entry = ttk.Entry(frame, textvariable=variable, width=width)
+        entry.grid(row=row, column=column + 1, sticky="ew", padx=4, pady=3)
+        return entry
 
     def build(self):
         top = ttk.Frame(self.root, padding=(14, 10))
@@ -203,13 +211,18 @@ class Launcher:
     def build_mission(self, page):
         current = ttk.Labelframe(page, text="Core 当前状态", padding=(8, 5))
         current.pack(fill="x", pady=(0, 5))
-        ttk.Label(current, textvariable=self.core_status, font=("TkDefaultFont", 13, "bold")).pack(anchor="w")
-        ttk.Label(current, textvariable=self.forward_avoidance, wraplength=440).pack(anchor="w")
+        current.columnconfigure(0, weight=1)
+        ttk.Label(current, textvariable=self.core_status, font=("TkDefaultFont", 13, "bold")).grid(row=0, column=0, sticky="w")
+        ttk.Label(current, textvariable=self.forward_avoidance, wraplength=440).grid(row=1, column=0, columnspan=2, sticky="w")
+        self.visualization_button = self.button(current, "开启可视化", self.toggle_visualization, 0, 1)
 
         speed = ttk.Labelframe(page, text="巡航速度上限 · 重启控制入口后生效", padding=8)
         speed.pack(fill="x")
-        self.field(speed, "水平（m/s）", self.xy_speed, 0, 0)
-        self.field(speed, "升降（m/s）", self.z_speed, 0, 2)
+        xy_entry = self.field(speed, "水平（m/s）", self.xy_speed, 0, 0)
+        z_entry = self.field(speed, "升降（m/s）", self.z_speed, 0, 2)
+        for entry in (xy_entry, z_entry):
+            entry.bind("<FocusOut>", self.persist_cruise_speeds)
+            entry.bind("<Return>", self.persist_cruise_speeds)
         route = ttk.Frame(page)
         route.pack(fill="x", pady=6)
         ttk.Label(route, textvariable=self.map).pack(side="left", padx=4)
@@ -296,7 +309,21 @@ class Launcher:
                 self.sim.log(f"{label}失败 · {error}")
                 self.messages.put(("error", str(error)))
 
+    def persist_cruise_speeds(self, _event=None):
+        try:
+            save_cruise_speeds(self.speed_preferences, self.xy_speed.get(), self.z_speed.get())
+        except OSError as error:
+            self.sim.log(f"保存巡航速度失败 · {error}")
+
+    def toggle_visualization(self):
+        if self.sim.owned("visualization"):
+            self.submit("关闭可视化", lambda: self.sim.stop("visualization"))
+        else:
+            self.submit("开启可视化", lambda: self.sim.start("visualization"))
+
     def start(self, key):
+        if key in ("core", "tracker"):
+            self.persist_cruise_speeds()
         options = dict(map_name=self.map.get(), route_name=self.route.get(),
                        xy=self.xy_speed.get(), z=self.z_speed.get(), interval=self.interval.get())
         if key == "recorder":
@@ -447,6 +474,7 @@ class Launcher:
             self.command_status.set(str(error))
 
     def close(self):
+        self.persist_cruise_speeds()
         self.manual(False)
         self.submit("关闭仿真启动器", self.sim.close, lambda _: self.root.destroy())
 
@@ -484,6 +512,9 @@ class Launcher:
             else:
                 status = "外部运行" if self.sim.active(key, graph) else "未运行"
             label.set(status)
+        caption = "关闭可视化" if self.sim.owned("visualization") else "开启可视化"
+        if self.visualization_button.cget("text") != caption:
+            self.visualization_button.configure(text=caption)
         px4 = self.sim.sample("state", 3.0, 3.0)
         extended = self.sim.sample("extended", 3.0, 3.0)
         core = self.sim.core_state(graph)
