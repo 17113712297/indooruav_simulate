@@ -36,6 +36,8 @@ class LauncherTests(unittest.TestCase):
         self.sim.fcu_seen = False
         self.sim.samples_lock = threading.Lock()
         self.sim.publisher_lock = threading.Lock()
+        self.sim.avoidance_template = SCRIPTS.parent / "config/metro_sim2_forward_pause.yaml"
+        self.sim.load_avoidance = Mock(return_value=({}, b""))
 
     def test_mutual_exclusion_and_stale_manual_input(self):
         graph = RosGraph(online=True, checked=time.monotonic(), velocity_frame="LOCAL_NED", launcher_subscribed=True,
@@ -434,7 +436,8 @@ class LauncherTests(unittest.TestCase):
 
             def command(modes):
                 return self.sim.control_command("core", graph, "map.pcd", route.name, "0.35", "0.20",
-                                                avoidance_modes=modes)
+                                                avoidance_settings={"forward_pause_modes": dict(zip(
+                                                    ("climb", "roof_cruise", "descend"), modes))})
 
             no_hover = command(("off", "stage_avoidance", "off"))
             self.assertFalse(any(arg.startswith("forward_obstacle_pause_config:=") for arg in no_hover))
@@ -614,6 +617,97 @@ class MetroLivoxScanTests(unittest.TestCase):
         self.assertEqual(scan.header.frame_id, "livox")
         self.assertEqual(scan.timebase, stamp.to_nsec())
         self.assertEqual([(point.x, point.offset_time) for point in scan.points], [(1.0, 0), (-2.0, 0)])
+
+
+class SharedAvoidanceConfigTests(unittest.TestCase):
+    shared = ("# 配置说明\n"
+              "forward_pause_modes:\n  climb: \"off\"  # 爬升\n  roof_cruise: hover_only\n  descend: \"off\"\n"
+              "forward_pause_forward_margin_m: 0.0\nforward_pause_side_margin_m: 0.33  # 保留注释\n"
+              "forward_pause_observation_distance_m: 7.0\nforward_pause_memory_confirm_scans: 3\n"
+              "sensor_frame: real_lidar\nrisk_latency_s: -1.0\n")
+
+    def test_merge_uses_shared_modes_and_memory_with_gazebo_calibration(self):
+        from forward_pause_config import load_shared_settings, simulation_settings
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "spatial_observation.yaml"
+            path.write_text(self.shared, encoding="utf-8")
+            settings, _ = load_shared_settings(path)
+            result = simulation_settings(SCRIPTS.parent / "config/metro_sim2_forward_pause.yaml", settings)
+            self.assertEqual(result["forward_pause_modes"]["roof_cruise"], "hover_only")
+            self.assertEqual(result["forward_pause_observation_distance_m"], 7.0)
+            self.assertEqual(result["forward_pause_memory_confirm_scans"], 3)
+            self.assertEqual(result["sensor_frame"], "livox")
+            self.assertEqual(result["risk_latency_s"], 0.5)
+            self.assertEqual(result["max_source_age_s"], 1.2)
+
+    def test_save_preserves_comments_and_rejects_concurrent_edit(self):
+        from forward_pause_config import load_shared_settings, save_shared_settings
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "spatial_observation.yaml"
+            path.write_text(self.shared, encoding="utf-8")
+            settings, snapshot = load_shared_settings(path)
+            settings["forward_pause_modes"]["climb"] = "hover_only"
+            settings["forward_pause_side_margin_m"] = 0.41
+            save_shared_settings(path, settings, snapshot)
+            text = path.read_text(encoding="utf-8")
+            self.assertIn('climb: "hover_only"  # 爬升', text)
+            self.assertIn("forward_pause_side_margin_m: 0.41  # 保留注释", text)
+            self.assertIn("sensor_frame: real_lidar\n", text)
+            self.assertIn("risk_latency_s: -1.0\n", text)
+            with self.assertRaisesRegex(RuntimeError, "配置已变化"):
+                save_shared_settings(path, settings, snapshot)
+            self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_rejects_noninteger_confirmation_and_invalid_observation_range(self):
+        from forward_pause_config import load_shared_settings, simulation_settings, validate_settings
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "spatial_observation.yaml"
+            path.write_text(self.shared, encoding="utf-8")
+            settings, _ = load_shared_settings(path)
+            with self.assertRaisesRegex(ValueError, "确认帧数"):
+                validate_settings({**settings, "forward_pause_memory_confirm_scans": 3.5})
+            with self.assertRaisesRegex(ValueError, "停车走廊"):
+                simulation_settings(SCRIPTS.parent / "config/metro_sim2_forward_pause.yaml",
+                                    {**settings, "forward_pause_observation_distance_m": 1.0})
+
+
+class MetroLivoxPairingTests(unittest.TestCase):
+    def test_waits_for_exact_scan_stamp_without_retimestamping(self):
+        from livox_ros_driver2.msg import CustomMsg
+        from metro_sim2_livox_observation import TfScanQueue
+
+        scans = TfScanQueue()
+        first, second = CustomMsg(), CustomMsg()
+        first.header.stamp = rospy.Time(10)
+        second.header.stamp = rospy.Time(10, 100000000)
+        scans.add(first, 20.0)
+        self.assertIsNone(scans.take(rospy.Time(10, 100000000), 20.2, 500000000, lambda stamp: False))
+        scans.add(second, 20.3)
+        result = scans.take(rospy.Time(10, 200000000), 20.48, 500000000,
+                            lambda stamp: stamp == rospy.Time(10))
+        self.assertIs(result, first)
+        self.assertEqual(result.header.stamp, rospy.Time(10))
+        self.assertIs(scans.take(rospy.Time(10, 300000000), 20.75, 500000000, lambda stamp: True), second)
+
+    def test_expired_scans_and_pre_reset_scans_cannot_be_released(self):
+        from livox_ros_driver2.msg import CustomMsg
+        from metro_sim2_livox_observation import TfScanQueue
+
+        scans = TfScanQueue()
+        frame = CustomMsg()
+        frame.header.stamp = rospy.Time(10)
+        scans.add(frame, 20.)
+        self.assertIsNone(scans.take(rospy.Time(10, 600000000), 20.2, 500000000, lambda stamp: True))
+        fresh_stamp = CustomMsg()
+        fresh_stamp.header.stamp = rospy.Time(10, 550000000)
+        scans.add(fresh_stamp, 21.)
+        self.assertIsNone(scans.take(rospy.Time(10, 600000000), 22.0, 500000000, lambda stamp: True))
+        scans.add(frame, 22.)
+        self.assertIsNone(scans.take(rospy.Time(10), 22.1, 500000000, lambda stamp: True))
+        self.assertIsNone(scans.take(rospy.Time(10, 100000000), 22.2, 500000000, lambda stamp: True))
 
 
 class MetroLivoxStatusTests(unittest.TestCase):

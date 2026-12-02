@@ -1,15 +1,54 @@
 #!/usr/bin/env python3
 """Run the shared Livox adapter with one diagnostic per Gazebo clock tick."""
 
+from collections import deque
 from pathlib import Path
 import runpy
 import threading
+import time
 
 from livox_ros_driver2.msg import CustomMsg
 from rosgraph_msgs.msg import Clock
 import roslib.packages
 import rospkg
 import rospy
+
+
+class TfScanQueue:
+    """Keep a short window of scans while localization catches up on exact TF."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._scans = deque(maxlen=6)
+        self._clock = rospy.Time()
+        self._last_scan = rospy.Time()
+
+    def add(self, message, received):
+        with self._lock:
+            if not message.header.stamp.is_zero() and message.header.stamp > self._last_scan:
+                self._scans.append((message, received))
+
+    def take(self, now, steady, max_age_ns, can_transform):
+        with self._lock:
+            if now < self._clock:
+                self._scans.clear()
+                self._last_scan = rospy.Time()
+            self._clock = now
+            self._scans = deque(
+                ((scan, received) for scan, received in self._scans
+                 if steady - received <= .9 and now.to_nsec() - scan.header.stamp.to_nsec() <= max_age_ns),
+                maxlen=6,
+            )
+            if now.is_zero():
+                return None
+            for scan, _ in reversed(self._scans):
+                stamp = scan.header.stamp
+                if stamp <= now and can_transform(stamp):
+                    self._last_scan = stamp
+                    self._scans = deque(((item, receipt) for item, receipt in self._scans
+                                         if item.header.stamp > stamp), maxlen=6)
+                    return scan
+        return None
 
 
 class TickStatusPublisher:
@@ -69,6 +108,31 @@ def main():
     rospy.init_node("livox_observation")
 
     class SimLivoxObservation(load_livox_observation()):
+        def __init__(self, custom_msg):
+            self._scan_queue = TfScanQueue()
+            super().__init__(custom_msg)
+
+        def observe(self, message):
+            self._scan_queue.add(message, time.monotonic())
+
+        def process_pending_scans(self):
+            while not rospy.is_shutdown() and not self.stop.wait(.02):
+                scan = self._scan_queue.take(
+                    rospy.Time.now(), time.monotonic(), self.max_age_ns,
+                    lambda stamp: self.buffer.can_transform(self.map_frame, self.expected_frame, stamp),
+                )
+                if scan is not None:
+                    super().observe(scan)
+
+        def run(self):
+            worker = threading.Thread(target=self.process_pending_scans, daemon=True)
+            worker.start()
+            try:
+                super().run()
+            finally:
+                self.stop.set()
+                worker.join()
+
         def publish_status(self):
             # The shared adapter serializes this hook across its scan and heartbeat threads.
             if not isinstance(self.status, TickStatusPublisher):

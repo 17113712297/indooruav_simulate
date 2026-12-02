@@ -23,6 +23,11 @@ risk_latency_s: 0.5
 risk_speed_bound_mps: 1.12
 risk_braking_distance_m: 1.9
 
+# Gazebo can take more wall time than simulated time between fresh scan/TF pairs.
+# The adapter still rejects new inputs older than its original 0.5 s ROS-time limit.
+max_source_age_s: 1.2
+heartbeat_timeout_s: 1.0
+
 forward_pause_modes:
   climb: "off"
   roof_cruise: "off"

@@ -19,12 +19,14 @@ from indooruav_msgs.srv import RecordWaypointTransitionRequest
 
 # Catkin's devel launcher executes this source file from a different directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from forward_pause_config import FIELDS, MODE_KEY, STAGES
 from sim_launcher_runtime import (
     DEFAULT_MAP, DEFAULT_ROUTE, LABELS, Simulator, bounded, convert_map, map_products,
 )
 
 
 AVOIDANCE_LABELS = {"关避障": "off", "只悬停": "hover_only", "避障绕行": "stage_avoidance"}
+AVOIDANCE_NAMES = {value: label for label, value in AVOIDANCE_LABELS.items()}
 CORE_STATES = {
     "Await": "待机",
     "CheckBeforeTakeOff": "起飞前自检",
@@ -64,7 +66,9 @@ class Launcher:
         self.interval = tk.StringVar(value="3.0")
         self.xy_speed = tk.StringVar(value="0.35")
         self.z_speed = tk.StringVar(value="0.20")
-        self.avoidance = tuple(tk.StringVar(value="关避障") for _ in range(3))
+        self.avoidance = tuple(tk.StringVar(value="关避障") for _ in STAGES)
+        self.avoidance_fields = {key: tk.StringVar() for key, _, _ in FIELDS}
+        self.avoidance_snapshot = None
         self.horizontal_step = tk.StringVar(value="0.10")
         self.vertical_step = tk.StringVar(value="0.05")
         self.yaw_step = tk.StringVar(value="5")
@@ -85,6 +89,7 @@ class Launcher:
         signal.signal(signal.SIGTERM, lambda *_: self.close())
         for target in (self.run_jobs, self.sim.monitor, self.sim.monitor_reloc):
             threading.Thread(target=target, daemon=True).start()
+        self.reload_avoidance()
         self.root.after(50, self.update)
 
     @staticmethod
@@ -227,8 +232,14 @@ class Launcher:
                     choices = tuple(AVOIDANCE_LABELS) if row < 4 else ("关避障", "只悬停")
                     ttk.Combobox(group, textvariable=variable, values=choices, state="readonly", width=11).grid(
                         row=row, column=1, sticky="ew", padx=3, pady=2)
-                ttk.Label(group, text="启动 Core 时生效。避障绕行目前按关避障执行。", wraplength=430).grid(
-                    row=5, column=0, columnspan=4, sticky="w", padx=4, pady=(3, 0))
+                settings = ttk.Frame(group)
+                settings.grid(row=5, column=0, columnspan=4, sticky="ew")
+                for index, (key, title, _) in enumerate(FIELDS):
+                    self.field(settings, title, self.avoidance_fields[key], index // 2, (index % 2) * 2, width=7)
+                self.button(group, "重新读取", self.reload_avoidance, 6, 0, columnspan=2)
+                self.button(group, "保存到避障配置", self.save_avoidance, 6, 2, columnspan=2)
+                ttk.Label(group, text="当前输入用于下一次仿真。保存会更新实机共用配置。避障绕行目前按关闭执行。",
+                          wraplength=430).grid(row=7, column=0, columnspan=4, sticky="w", padx=4, pady=(3, 0))
         ttk.Label(page, textvariable=self.flight_status, wraplength=450).pack(anchor="w", pady=7)
         ttk.Label(page, text="Core 执行模拟媒体动作，并在末停留点降落。", wraplength=450).pack(anchor="w")
 
@@ -291,8 +302,36 @@ class Launcher:
         if key == "recorder":
             options["route_name"] = self.new_route.get()
         if key == "core":
-            options["avoidance_modes"] = tuple(AVOIDANCE_LABELS[mode.get()] for mode in self.avoidance)
+            if self.avoidance_snapshot is None:
+                self.command_status.set("请先读取避障配置")
+                return
+            options["avoidance_settings"] = self.avoidance_values()
         self.submit(f"启动 {LABELS[key]}", lambda: self.sim.start(key, **options))
+
+    def avoidance_values(self):
+        values = {key: field.get() for key, field in self.avoidance_fields.items()}
+        values[MODE_KEY] = {stage: AVOIDANCE_LABELS[field.get()] for stage, field in zip(STAGES, self.avoidance)}
+        return values
+
+    def show_avoidance(self, result):
+        settings, self.avoidance_snapshot = result
+        for stage, field in zip(STAGES, self.avoidance):
+            field.set(AVOIDANCE_NAMES[settings[MODE_KEY][stage]])
+        for key, field in self.avoidance_fields.items():
+            field.set(str(settings[key]))
+
+    def reload_avoidance(self):
+        self.submit("读取避障配置", self.sim.load_avoidance, self.show_avoidance)
+
+    def save_avoidance(self):
+        snapshot = self.avoidance_snapshot
+        if snapshot is None:
+            self.command_status.set("请先读取避障配置")
+            return
+        if not messagebox.askyesno("保存共用避障配置", "保存会写回避障包配置，影响后续读取该文件的实机任务。确定保存？"):
+            return
+        values = self.avoidance_values()
+        self.submit("保存共用避障配置", lambda: self.sim.save_avoidance(values, snapshot), self.show_avoidance)
 
     def stop(self, key):
         if key == "manual":

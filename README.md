@@ -11,7 +11,7 @@
 | 三维建图与定位 | 操控页调用 `indooruav_localize` 建图、保存 PCD，或加载已有 PCD 做重定位。定位成功后，航点录制和跟踪使用 `map` 坐标系下的 `/Odometry_global`。 |
 | 航点录制与二维地图 | [sim_waypoint_recorder.launch](launch/sim_waypoint_recorder.launch) 支持新建航线。可手动记录停留点或标记两个巡检分界点，自动录制穿越点。可用所选 PCD 和航线生成二维地图、停留点像素坐标和坐标变换。 |
 | 手动飞行与独立跟踪 | [手飞启动配置](launch/metro_sim_controller.launch) 接入仿真控制器，支持起降、点按调速和归零悬停。[独立跟踪启动配置](launch/metro_sim2_waypoint_tracking.launch) 调用 `indooruav_waypoint` 执行所选航线，支持执行、暂停、继续和显式降落。 |
-| Core 巡检 | [metro_sim2_core.launch](launch/metro_sim2_core.launch) 接入 Core 状态机和航点跟踪。[仿真桥接](scripts/metro_sim2_core_bridge.py) 处理起飞、末停留点降落、媒体动作回执及任务完成。当前拍照录像使用模拟回执。起飞、巡航和降落三段默认关避障，可在操控页单独选择只悬停。前两段的避障绕行选项目前按关避障运行。 |
+| Core 巡检 | [metro_sim2_core.launch](launch/metro_sim2_core.launch) 接入 Core 状态机和航点跟踪。[仿真桥接](scripts/metro_sim2_core_bridge.py) 处理起飞、末停留点降落、媒体动作回执及任务完成。当前拍照录像使用模拟回执。爬升、巡航和下降的避障模式从共用配置读取，可在操控页分别调整。前两段的避障绕行选项目前按关避障运行。 |
 
 [操控页脚本](scripts/sim_launcher_gui.py) 提供四个操作页和实时日志。[运行模块](scripts/sim_launcher_runtime.py) 管理 ROS Master、仿真时钟和子进程，检查定位和飞控反馈，并让手飞、独立跟踪和 Core 三个控制入口互斥。
 
@@ -42,7 +42,9 @@ rosrun indooruav_simulate sim_launcher_gui.py
 
 「结束巡检」停止 Core 和航点跟踪，并保留本窗口的仿真控制器。飞控已进入自动降落时会继续降落。需要立即停止本窗口启动的整套仿真时，在「环境与地图」选择「直接结束仿真」。ROS Master 可继续用于下一轮仿真。
 
-使用「只悬停」时，航线须包含两个分界点。构建避障节点时使用 `catkin_make -DINDOORUAV_BUILD_SPATIAL=ON -j3 -l3`。下拉设置在下一次启动 Core 时生效。
+「任务飞行」从 `indooruav_avoidance/config/spatial_observation.yaml` 读取航段模式、前向和侧向余量、障碍观察距离及记忆确认帧数。启动 Core 使用界面的当前值，并保留仿真专用的雷达来源、外参、超时和停车预算。点击「保存到避障配置」会写回共用 YAML，供后续仿真和实机读取。
+
+使用「只悬停」时，航线须包含两个分界点。仿真点云会等到原始采样时刻的定位 TF 可用再进入避障检测。过期点云会丢弃，断流仍会触发 Core 保护暂停。构建避障节点时使用 `catkin_make -DINDOORUAV_BUILD_SPATIAL=ON -j3 -l3`。下拉设置在下一次启动 Core 时生效。
 
 ## 离线回归
 

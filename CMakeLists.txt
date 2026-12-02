@@ -168,7 +168,7 @@ catkin_install_python(PROGRAMS
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
-install(FILES scripts/sim_launcher_runtime.py
+install(FILES scripts/sim_launcher_runtime.py scripts/forward_pause_config.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 

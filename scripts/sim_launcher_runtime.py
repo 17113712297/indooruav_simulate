@@ -31,6 +31,7 @@ from std_msgs.msg import String
 import rospy
 import yaml
 
+from forward_pause_config import MODE_KEY, load_shared_settings, save_shared_settings, simulation_settings
 from metro_sim2_core_bridge import route_stops, valid_pose, validate_staged_route
 
 
@@ -48,9 +49,6 @@ CONTROL = ("manual", "tracker", "core", "core_controller")
 SETPOINTS = (MAVROS + "/setpoint_velocity/cmd_vel", MAVROS + "/setpoint_raw/local")
 DEFAULT_ROUTE = "fangz1.yaml"
 DEFAULT_MAP = "metro_sim2.pcd"
-AVOIDANCE_STAGES = ("climb", "roof_cruise", "descend")
-AVOIDANCE_MODES = ("off", "hover_only", "stage_avoidance")
-DEFAULT_AVOIDANCE = ("off", "off", "off")
 FRESH_POSE = 0.5
 LABELS = {
     "master": "ROS Master", "world": "Gazebo / PX4 SITL", "mavros": "MAVROS",
@@ -276,6 +274,8 @@ class Simulator:
         self.run_cwd.mkdir()
         src = workspace / "src"
         self.paths = {pkg: src / f"indooruav_{pkg}" for pkg in ("localize", "simulate", "waypoint")}
+        self.avoidance_path = src / "indooruav_avoidance/config/spatial_observation.yaml"
+        self.avoidance_template = self.paths["simulate"] / "config/metro_sim2_forward_pause.yaml"
         self.maps = self.paths["localize"] / "map3d"
         self.routes = self.paths["waypoint"] / "waypoints"
         self.map2d = self.paths["localize"] / "map2d"
@@ -742,8 +742,16 @@ class Simulator:
             return bool(other or NODES["tracker"] & graph.nodes or NODES["core"] & graph.nodes)
         return owner == "tracker" and bool(NODES["core"] & graph.nodes)
 
+    def load_avoidance(self):
+        return load_shared_settings(self.avoidance_path)
+
+    def save_avoidance(self, settings, snapshot):
+        simulation_settings(self.avoidance_template, settings)
+        save_shared_settings(self.avoidance_path, settings, snapshot)
+        return self.load_avoidance()
+
     def start(self, key, *, map_name="", route_name="", xy="0.35", z="0.20", interval="3",
-              avoidance_modes=DEFAULT_AVOIDANCE):
+              avoidance_settings=None):
         if key == "master":
             self.ensure_master()
             return
@@ -797,7 +805,7 @@ class Simulator:
             self.recorder_dirty = False
             self.recorder_auto = False
         else:
-            command = self.control_command(key, graph, map_name, route_name, xy, z, avoidance_modes=avoidance_modes)
+            command = self.control_command(key, graph, map_name, route_name, xy, z, avoidance_settings=avoidance_settings)
         if key == "core":
             with self.samples_lock:
                 for sample in ("core", "core_stage", "forward_pause", "obstacle_pause"):
@@ -836,7 +844,7 @@ class Simulator:
             self.terminate(key)
             raise RuntimeError("航点录制服务未就绪")
 
-    def control_command(self, key, graph, map_name, route_name, xy, z, *, avoidance_modes=DEFAULT_AVOIDANCE):
+    def control_command(self, key, graph, map_name, route_name, xy, z, *, avoidance_settings=None):
         if self.flight_conflicts(graph, None):
             raise RuntimeError("手动、独立跟踪与 Core 共用控制器。先关闭已有控制入口")
         if not self.grounded() or self.pose("px4_pose") is None:
@@ -870,14 +878,12 @@ class Simulator:
         launch_file = "metro_sim2_core.launch" if key == "core" else "metro_sim2_waypoint_tracking.launch"
         command = ["roslaunch", "indooruav_simulate", launch_file]
         if key == "core":
-            if (len(avoidance_modes) != len(AVOIDANCE_STAGES)
-                    or any(mode not in AVOIDANCE_MODES for mode in avoidance_modes)
-                    or avoidance_modes[2] == "stage_avoidance"):
-                raise ValueError("避障阶段选项无效")
+            if avoidance_settings is None:
+                avoidance_settings, _ = self.load_avoidance()
+            config = simulation_settings(self.avoidance_template, avoidance_settings)
+            avoidance_modes = config[MODE_KEY].values()
             if "hover_only" in avoidance_modes:
                 validate_staged_route(source)
-                config = yaml.safe_load((self.paths["simulate"] / "config/metro_sim2_forward_pause.yaml").read_text())
-                config["forward_pause_modes"] = dict(zip(AVOIDANCE_STAGES, avoidance_modes))
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="forward-pause-",
                                                  suffix=".yaml", dir=self.output, delete=False) as settings:
                     yaml.safe_dump(config, settings, sort_keys=False)

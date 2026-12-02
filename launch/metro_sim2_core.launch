@@ -38,6 +38,7 @@
       <param name="source_topic" value="/metro_sim2/avoidance/livox"/>
       <param name="expected_sensor_frame" value="livox"/>
       <param name="source_ros_clock" value="true" type="bool"/>
+      <param name="stream_timeout_s" value="0.9" type="double"/>
     </node>
     <include file="$(find indooruav_avoidance)/launch/forward_obstacle_pause.launch">
       <arg name="config" value="$(arg forward_obstacle_pause_config)"/>
