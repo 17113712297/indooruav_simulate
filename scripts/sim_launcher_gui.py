@@ -73,6 +73,7 @@ class Launcher:
         self.feedback = tk.StringVar()
         self.record_status = tk.StringVar(value="未启动录制器")
         self.core_status = tk.StringVar(value="等待 Core 状态")
+        self.forward_avoidance = tk.StringVar(value="前向避障 · 未在巡航")
         self.flight_status = tk.StringVar()
         self.manual_status = tk.StringVar()
         self.pixel_status = tk.StringVar(value="等待二维地图")
@@ -146,8 +147,9 @@ class Launcher:
         services.columnconfigure(1, weight=1)
         for row, key in enumerate(("master", "world", "mavros", "relay", "mapping", "localize")):
             self.process_row(services, key, row)
+        self.button(services, "直接结束仿真", self.end_simulation, 6, 2, columnspan=2)
         ttk.Label(services, text="先启动或连接 ROS Master，再启动仿真、MAVROS 和桥接。").grid(
-            row=6, column=0, columnspan=4, sticky="w", pady=4)
+            row=7, column=0, columnspan=4, sticky="w", pady=4)
         maps = ttk.Labelframe(page, text="三维地图", padding=8)
         maps.pack(fill="x", pady=10)
         maps.columnconfigure(1, weight=1)
@@ -197,6 +199,7 @@ class Launcher:
         current = ttk.Labelframe(page, text="Core 当前状态", padding=(8, 5))
         current.pack(fill="x", pady=(0, 5))
         ttk.Label(current, textvariable=self.core_status, font=("TkDefaultFont", 13, "bold")).pack(anchor="w")
+        ttk.Label(current, textvariable=self.forward_avoidance, wraplength=440).pack(anchor="w")
 
         speed = ttk.Labelframe(page, text="巡航速度上限 · 重启控制入口后生效", padding=8)
         speed.pack(fill="x")
@@ -216,6 +219,9 @@ class Launcher:
             for col, (label, action) in enumerate(actions):
                 self.button(group, label, lambda owner=owner, action=action: self.fly(owner, action), 1, col)
             if owner == "core":
+                self.return_button = self.button(group, "返航", lambda: self.fly("core", "return"), 1, 3)
+                self.return_button.state(["disabled"])
+                self.button(group, "结束巡检", self.end_core, 2, 2, columnspan=2)
                 for row, (title, variable) in enumerate(zip(("起飞阶段", "巡航阶段", "降落阶段"), self.avoidance), 2):
                     ttk.Label(group, text=title).grid(row=row, column=0, sticky="w", padx=4)
                     choices = tuple(AVOIDANCE_LABELS) if row < 4 else ("关避障", "只悬停")
@@ -292,6 +298,14 @@ class Launcher:
         if key == "manual":
             self.manual(False)
         self.submit(f"停止 {LABELS[key]}", lambda: self.sim.stop(key))
+
+    def end_core(self):
+        self.submit("结束 Core 巡检", self.sim.end_core)
+
+    def end_simulation(self):
+        if messagebox.askyesno("直接结束仿真", "立即停止本窗口的 Gazebo、PX4 SITL 和相关仿真进程？"):
+            self.manual(False)
+            self.submit("直接结束仿真", self.sim.end_simulation)
 
     def fly(self, owner, action):
         if owner == "manual" and action == "land":
@@ -403,6 +417,8 @@ class Launcher:
                 status = "ROS Master 未连接"
             elif self.sim.active("core", graph):
                 status = "等待 Core 状态"
+            elif self.sim.owned("core_controller"):
+                status = "巡检已结束 · 仿真控制器保留"
             else:
                 status = "Core 未启动"
         else:
@@ -412,6 +428,10 @@ class Launcher:
                 stage = self.sim.core_cruise_stage(graph)
                 status += f" · {CRUISE_STAGES.get(stage, '航段未报告')}"
         self.core_status.set(status)
+        avoidance = self.sim.forward_avoidance_status(graph, core)
+        self.forward_avoidance.set(f"前向避障 · {avoidance}")
+        can_return = core is not None and core.data == "Paused" and self.sim.owned("core")
+        self.return_button.state(["!disabled"] if can_return else ["disabled"])
 
     def update_status(self):
         graph = self.sim.graph

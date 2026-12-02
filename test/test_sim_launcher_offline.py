@@ -94,6 +94,86 @@ class LauncherTests(unittest.TestCase):
         self.sim.samples["clock"] = Clock(clock=rospy.Time(5)), now - 1
         self.assertIsNone(self.sim.pose("map_odom"))
 
+    def test_avoidance_distinguishes_live_observation_and_latched_pause(self):
+        from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+        from std_msgs.msg import String
+
+        topic = "/indooruav/avoidance/forward_pause/status"
+        graph = RosGraph(online=True, publishers={topic: ["/forward_obstacle_pause"]})
+        self.sim.receive(Clock(rospy.Time(10)), "clock")
+
+        def diagnostic(reason, valid, source="none"):
+            snapshot = DiagnosticStatus(name="indooruav_avoidance/forward_pause",
+                                        hardware_id="/forward_obstacle_pause", message=reason,
+                                        values=[KeyValue("observation_valid", valid), KeyValue("obstacle_source", source)])
+            message = DiagnosticArray(status=[snapshot])
+            message.header.stamp = rospy.Time(10)
+            self.sim.receive(message, "forward_pause")
+
+        cruise, paused = String("Cruise"), String("Paused")
+        self.sim.receive(cruise, "core")
+        diagnostic("no_forward_hit_in_scan", "true")
+        self.assertEqual(self.sim.forward_avoidance_status(graph, cruise), "当前观测未命中障碍")
+        diagnostic("forward_obstacle", "true", "live")
+        self.assertEqual(self.sim.forward_avoidance_status(graph, cruise), "检测到障碍 · 实时点云")
+        diagnostic("forward_scan_tf_expired", "false", "live")
+        self.assertIn("观测不可用", self.sim.forward_avoidance_status(graph, cruise))
+        self.assertNotIn("因障碍暂停", self.sim.forward_avoidance_status(graph, paused))
+        self.sim.receive(paused, "core")
+        diagnostic("inactive", "false", "live")
+        self.assertEqual(self.sim.forward_avoidance_status(graph, paused),
+                         "因障碍暂停 · 触发依据为实时点云；当前障碍未确认")
+        self.assertIn("因障碍暂停", self.sim.forward_avoidance_status(RosGraph(), paused))
+        self.sim.receive(cruise, "core")
+        self.assertIn("观测不可用", self.sim.forward_avoidance_status(RosGraph(), cruise))
+
+    def test_return_uses_the_core_service_only_while_paused(self):
+        from std_msgs.msg import String
+
+        name = "/indooruav_core/state_machine_event/return"
+        self.sim.require_graph = Mock(return_value=RosGraph(services={name: ["/indooruav_core"]}))
+        self.sim.require_control = Mock()
+        self.sim.core_state = Mock(return_value=String("Cruise"))
+        self.sim.control_paths = {"core": ("metro_sim2.pcd", "route.yaml", .35, .2)}
+        self.sim.require_localized = Mock()
+        self.sim.offboard = Mock(return_value=True)
+        self.sim.service = Mock()
+        with self.assertRaisesRegex(RuntimeError, "Paused"):
+            self.sim.flight_action("core", "return")
+        self.sim.service.assert_not_called()
+        self.sim.core_state.return_value = String("Paused")
+        self.sim.flight_action("core", "return")
+        self.sim.service.assert_called_once_with(name, timeout=10)
+
+    def test_end_core_stops_tracking_and_keeps_its_hover_controller(self):
+        from unittest.mock import call
+
+        owned = {"core", "core_controller", "world"}
+        self.sim.owned.side_effect = owned.__contains__
+        tracker = "/indooruav_controller/waypoint_tracker/stop"
+        hover = "/indooruav_controller/controller_simulate/hover"
+        self.sim.require_graph = Mock(return_value=RosGraph(services={tracker: ["/waypoint_tracker_node"],
+                                                                      hover: ["/controller_simulate_node"]}))
+        self.sim.service = Mock()
+        self.sim.terminate = Mock(side_effect=owned.remove)
+        self.sim.require_grounded_for_shutdown = Mock(side_effect=AssertionError("landing gate invoked"))
+        self.sim.end_core()
+        self.assertEqual(self.sim.service.call_args_list, [call(tracker, timeout=3), call(hover, timeout=3)])
+        self.sim.terminate.assert_called_once_with("core")
+        self.assertEqual(owned, {"core_controller", "world"})
+
+    def test_end_simulation_stops_owned_groups_without_touchdown_or_master(self):
+        owned = {"master", "core", "core_controller", "mavros", "world"}
+        self.sim.owned.side_effect = owned.__contains__
+        self.sim.read_graph = Mock(return_value=RosGraph())
+        self.sim.terminate = Mock(side_effect=owned.remove)
+        self.sim.fcu_seen = True
+        self.sim.require_grounded_for_shutdown = Mock(side_effect=AssertionError("landing gate invoked"))
+        self.sim.end_simulation()
+        self.assertEqual([entry.args[0] for entry in self.sim.terminate.call_args_list],
+                         ["core", "core_controller", "mavros", "world"])
+        self.assertEqual(owned, {"master"})
+
     def test_core_stage_follows_cruise_and_clears_when_core_leaves_it(self):
         from std_msgs.msg import String
 
@@ -141,11 +221,36 @@ class LauncherTests(unittest.TestCase):
     def test_stale_gazebo_registration_does_not_look_like_external_world(self):
         self.sim.call_master = Mock(return_value=(
             [["/clock", ["/gazebo"]]], [], [["/gazebo/get_world_properties", ["/gazebo"]]]))
-        self.sim.world_node_responds = Mock(return_value=False)
+        self.sim.node_registration_is_stale = Mock(return_value=True)
         graph = self.sim.read_graph()
         self.assertTrue(graph.online)
         self.assertFalse(self.sim.active("world", graph))
         self.assertNotIn("/gazebo/get_world_properties", graph.services)
+
+    def test_stale_localizer_and_rviz_do_not_block_localization(self):
+        self.sim.call_master = Mock(return_value=(
+            [["/Odometry_global", ["/localizer_node"]]],
+            [["/livox/lidar", ["/localizer_node"]], ["/clock", ["/sim_launcher", "/rviz"]]],
+            [["/slam_reloc_check", ["/localizer_node"]]],
+        ))
+        self.sim.node_registration_is_stale = Mock(return_value=True)
+        graph = self.sim.read_graph()
+        self.assertTrue(graph.online)
+        self.assertTrue(graph.launcher_subscribed)
+        self.assertFalse(self.sim.active("localize", graph))
+        self.assertNotIn("/rviz", graph.nodes)
+        self.assertNotIn("/slam_reloc_check", graph.services)
+        self.assertNotIn("/Odometry_global", graph.publishers)
+
+    def test_stop_of_already_exited_localizer_is_idempotent(self):
+        self.sim.read_graph = self.sim.require_graph = Mock(return_value=RosGraph(online=True))
+        self.sim.terminate = Mock()
+        self.sim.stop("localize")
+        self.sim.terminate.assert_not_called()
+        self.sim.read_graph.return_value = RosGraph(online=True, nodes={"/localizer_node"})
+        with self.assertRaisesRegex(RuntimeError, "外部定位"):
+            self.sim.stop("localize")
+        self.sim.terminate.assert_not_called()
 
     def test_world_stop_does_not_need_ros_graph_or_stop_master(self):
         self.sim.owned.side_effect = lambda key: key in ("world", "master")
@@ -160,10 +265,10 @@ class LauncherTests(unittest.TestCase):
 
         self.sim.owned = Simulator.owned.__get__(self.sim)
         self.sim.process_lock = threading.Lock()
-        self.sim.world_owner = "metro-world-offline-test-" + str(os.getpid())
+        self.sim.process_owner = "metro-world-offline-test-" + str(os.getpid())
         leader = subprocess.Popen(["/bin/true"], start_new_session=True)
         leader.wait(timeout=2)
-        env = {**os.environ, "INDOORUAV_SIM_WORLD": self.sim.world_owner}
+        env = {**os.environ, "INDOORUAV_SIM_OWNER": self.sim.process_owner + ":world"}
         child = subprocess.Popen(["/bin/sleep", "25"], start_new_session=True, env=env)
         external = subprocess.Popen(["/bin/sleep", "25"], start_new_session=True)
         self.sim.processes = {"world": leader}

@@ -38,6 +38,10 @@ rosrun indooruav_simulate sim_launcher_gui.py
 4. 执行完整巡检时，在「任务飞行」启动 Core，等状态到 `Await` 后点击「开始任务」。Core 依次执行起飞、巡航和降落，在末停留点附近着地。默认水平、升降巡航限速分别为 `0.35 m/s`、`0.20 m/s`，修改后重启相应控制入口。
 5. 确认 PX4 已着地且解除武装后，停止飞行入口和录制器，再依次停止建图或定位、桥接、MAVROS、Gazebo。确认没有其他 ROS 节点连接后，可单独停止本窗口启动的 ROS Master。进程日志和地图坐标变换写入项目的 `outputs/sim_launcher/<会话目录>`。二维地图 PNG 保存到 `indooruav_localize/map2d`，航点像素坐标 `<航线>_pixel.yaml` 保存到 `indooruav_waypoint/waypoints_pixel`。
 
+「任务飞行」实时显示 Core 状态和前向避障结果。「因障碍暂停」记录的是触发时的障碍，当前障碍状态需要重新观测。「返航」在 Core 已暂停时可用，沿航线返回首停留点并降落。
+
+「结束巡检」停止 Core 和航点跟踪，并保留本窗口的仿真控制器。飞控已进入自动降落时会继续降落。需要立即停止本窗口启动的整套仿真时，在「环境与地图」选择「直接结束仿真」。ROS Master 可继续用于下一轮仿真。
+
 使用「只悬停」时，航线须包含两个分界点。构建避障节点时使用 `catkin_make -DINDOORUAV_BUILD_SPATIAL=ON -j3 -l3`。下拉设置在下一次启动 Core 时生效。
 
 ## 离线回归

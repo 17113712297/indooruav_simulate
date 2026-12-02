@@ -6,6 +6,7 @@
   <arg name="takeoff_altitude" default="2.274"/>
   <arg name="start_x" default="0.106"/>
   <arg name="start_y" default="0.060"/>
+  <arg name="start_controller" default="true"/>
   <arg name="config" default="$(find indooruav_simulate)/config/metro_sim2_core.yaml"/>
   <arg name="forward_obstacle_pause_config" default=""/>
 
@@ -16,6 +17,7 @@
     <arg name="z_speed" value="$(arg z_speed)"/>
     <arg name="start_x" value="$(arg start_x)"/>
     <arg name="start_y" value="$(arg start_y)"/>
+    <arg name="start_controller" value="$(arg start_controller)"/>
     <arg name="takeoff_altitude" value="$(arg takeoff_altitude)"/>
     <arg name="cruise_complete_service" value="/indooruav_core/state_machine_event/cruise_complete"/>
     <arg name="return_complete_service" value="/indooruav_core/state_machine_event/return_complete"/>

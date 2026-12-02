@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import uuid
 import xmlrpc.client
 
+from diagnostic_msgs.msg import DiagnosticArray
 from geometry_msgs.msg import PoseStamped, Twist
 from indooruav_msgs.srv import RecordWaypointTransitionRequest
 from mavros_msgs.msg import ExtendedState, State
@@ -37,10 +38,13 @@ MAVROS = "/solo_0/mavros"
 CONTROLLER = "/indooruav_controller/controller_simulate"
 TRACKER = "/indooruav_controller/waypoint_tracker"
 CORE = "/indooruav_core/state_machine"
+FORWARD_PAUSE_STATUS = "/indooruav/avoidance/forward_pause/status"
+OBSTACLE_SOURCES = {"live": "实时点云", "memory": "已记忆障碍"}
+OBSTACLE_REASONS = {"forward_obstacle", "forward_obstacle_pause_accepted", "forward_obstacle_pause_failed"}
 EVENT = "/indooruav_core/state_machine_event"
 RECORDER = "/indooruav_controller/waypoint_recorder"
 MANUAL_INPUT = "/sim_launcher/manual/cmd_vel"
-CONTROL = ("manual", "tracker", "core")
+CONTROL = ("manual", "tracker", "core", "core_controller")
 SETPOINTS = (MAVROS + "/setpoint_velocity/cmd_vel", MAVROS + "/setpoint_raw/local")
 DEFAULT_ROUTE = "fangz1.yaml"
 DEFAULT_MAP = "metro_sim2.pcd"
@@ -52,6 +56,7 @@ LABELS = {
     "master": "ROS Master", "world": "Gazebo / PX4 SITL", "mavros": "MAVROS",
     "relay": "雷达 / IMU 桥接", "mapping": "建图", "localize": "定位",
     "recorder": "航点录制", "tracker": "独立跟踪", "core": "Core 任务", "manual": "手动控制",
+    "core_controller": "Core 仿真控制器",
 }
 NODES = {
     "world": {"/gazebo", "/gazebo_gui", "/solo_0/sitl_0"},
@@ -62,6 +67,7 @@ NODES = {
     "recorder": {"/waypoint_recorder_node"},
     "tracker": {"/waypoint_tracker_node"},
     "core": {"/indooruav_core", "/metro_sim2_core_bridge"},
+    "core_controller": set(),
     "manual": {"/controller_simulate_node"},
 }
 DEPENDENTS = {
@@ -287,7 +293,7 @@ class Simulator:
         os.environ.pop("ROS_NAMESPACE", None)
         self.env = None
         self.processes = {}
-        self.world_owner = uuid.uuid4().hex
+        self.process_owner = uuid.uuid4().hex
         self.process_lock = threading.Lock()
         self.logs = {}
         self.graph = RosGraph()
@@ -325,26 +331,44 @@ class Simulator:
                 raise RuntimeError(message)
             return value
 
-    def world_node_responds(self, node):
+    def node_registration_is_stale(self, node):
         try:
             uri = self.call_master("lookupNode", node)
-            with xmlrpc.client.ServerProxy(uri, transport=MasterTransport()) as server:
-                return server.getPid("/sim_launcher")[0] == 1
-        except (OSError, RuntimeError, ValueError, xmlrpc.client.Error):
+        except RuntimeError:
+            # The master no longer knows the node from the graph snapshot.
+            return True
+        except (OSError, xmlrpc.client.Error):
             return False
+        try:
+            with xmlrpc.client.ServerProxy(uri, transport=MasterTransport()) as server:
+                server.getPid("/sim_launcher")
+        except ConnectionRefusedError:
+            return True
+        except (OSError, ValueError, xmlrpc.client.Error):
+            # A timeout or an unfamiliar endpoint alone does not prove that an external node exited.
+            pass
+        return False
 
     def read_graph(self):
         try:
             pubs, subs, services = self.call_master("getSystemState")
             nodes = {node for group in (pubs, subs, services) for _, names in group for node in names}
-            if nodes & NODES["world"] and not self.owned("world"):
-                # A forced exit can leave registrations in an otherwise healthy master.
-                dead = {name for name in nodes & NODES["world"] if not self.world_node_responds(name)}
+            # roslaunch can leave its old topics and services registered after a node exits.
+            candidates = set()
+            for key in ("world", "localize"):
+                if nodes & NODES[key] and not self.owned(key):
+                    candidates.update(nodes & NODES[key])
+            if "/rviz" in nodes and not self.owned("localize") and not self.owned("mapping"):
+                candidates.add("/rviz")
+            dead = {name for name in candidates if self.node_registration_is_stale(name)}
+            if dead:
                 nodes -= dead
-                pubs = {topic: [name for name in names if name not in dead] for topic, names in pubs}
-                services = {topic: [name for name in names if name not in dead] for topic, names in services}
-                pubs = {topic: names for topic, names in pubs.items() if names}
-                services = {topic: names for topic, names in services.items() if names}
+
+                def remove_dead(entries):
+                    return {topic: providers for topic, names in entries
+                            if (providers := [name for name in names if name not in dead])}
+
+                pubs, subs, services = map(remove_dead, (pubs, subs, services))
             def param(name):
                 try:
                     return self.call_master("getParam", name)
@@ -409,6 +433,7 @@ class Simulator:
             ("/clock", Clock, "clock"), ("/Odometry", Odometry, "local_odom"),
             ("/Odometry_global", Odometry, "map_odom"), (CORE + "/state", String, "core"),
             (CORE + "/cruise_stage", String, "core_stage"),
+            (FORWARD_PAUSE_STATUS, DiagnosticArray, "forward_pause"),
             (TRACKER + "/status", String, "tracker"), (MAVROS + "/state", State, "state"),
             (MAVROS + "/extended_state", ExtendedState, "extended"),
             (MAVROS + "/local_position/pose", PoseStamped, "px4_pose"), ("/livox/imu", Imu, "imu"),
@@ -429,10 +454,24 @@ class Simulator:
                 self.shutdown_landed = False
                 self.shutdown_land_after = None
                 self.mavros_ground_stop = False
-            if key == "core" and message.data != "Cruise":
+            if key == "core":
                 previous_core = self.samples.get("core")
-                if previous_core is not None and previous_core[0].data == "Cruise":
+                previous_state = previous_core[0].data if previous_core else None
+                if previous_state == "Cruise" and message.data != "Cruise":
                     self.samples.pop("core_stage", None)
+                if message.data != previous_state and message.data != "Paused":
+                    self.samples.pop("obstacle_pause", None)
+                    self.samples.pop("forward_pause", None)
+            if key == "forward_pause":
+                diagnostic, fields = self.forward_diagnostic(message)
+                core = self.samples.get("core")
+                if diagnostic and core:
+                    phase = core[0].data
+                    reason = diagnostic.message
+                    source = fields.get("obstacle_source")
+                    if ((reason == "forward_obstacle_pause_accepted" and phase in ("Cruise", "Paused"))
+                            or (reason == "inactive" and phase == "Paused" and source in OBSTACLE_SOURCES)):
+                        self.samples["obstacle_pause"] = OBSTACLE_SOURCES.get(source, "障碍检测"), now
             self.samples[key] = message, now
             if key == "state" and message.connected:
                 self.fcu_seen = True
@@ -486,6 +525,38 @@ class Simulator:
             if state and state[0].data == "Cruise" and stage and stage[0].data != "NONE":
                 return stage[0].data
         return None
+
+    @staticmethod
+    def forward_diagnostic(message):
+        if message is not None:
+            for report in message.status:
+                if report.name == "indooruav_avoidance/forward_pause" and report.hardware_id == "/forward_obstacle_pause":
+                    return report, {pair.key: pair.value for pair in report.values}
+        return None, {}
+
+    def forward_avoidance_status(self, graph, core):
+        if core is None or core.data not in ("Cruise", "Paused"):
+            return "未在巡航"
+        if core.data == "Paused":
+            source = self.sample("obstacle_pause", None, math.inf)
+            if source:
+                return f"因障碍暂停 · 触发依据为{source}；当前障碍未确认"
+            return "观测不可用 · 已暂停，未记录障碍触发"
+        if not graph.publishers.get(FORWARD_PAUSE_STATUS):
+            return "观测不可用 · 检测器未发布"
+        report, fields = self.forward_diagnostic(self.sample("forward_pause", .75, .75))
+        if report is None:
+            return "观测不可用 · 等待新鲜诊断"
+        reason = report.message
+        if reason == "forward_stage_off":
+            return "当前航段避障关闭"
+        if fields.get("observation_valid") == "true":
+            if reason in OBSTACLE_REASONS:
+                source = OBSTACLE_SOURCES.get(fields.get("obstacle_source"))
+                return f"检测到障碍 · {source}" if source else "检测到障碍"
+            if reason == "no_forward_hit_in_scan":
+                return "当前观测未命中障碍"
+        return f"观测不可用 · {reason}" if reason else "观测不可用"
 
     def pose(self, key):
         message = self.sample(key, FRESH_POSE)
@@ -544,19 +615,19 @@ class Simulator:
         return state is not None and state.connected and state.armed and state.mode == "OFFBOARD"
 
     @staticmethod
-    def world_process_identity(process):
+    def process_identity(process):
         fields = (process / "stat").read_bytes().rsplit(b")", 1)[1].split()
         return None if fields[0] in (b"Z", b"X") else fields[19]
 
-    def world_processes(self):
-        marker = f"INDOORUAV_SIM_WORLD={self.world_owner}".encode()
+    def managed_processes(self, key):
+        marker = f"INDOORUAV_SIM_OWNER={self.process_owner}:{key}".encode()
         for process in Path("/proc").iterdir():
             if not process.name.isdecimal():
                 continue
             try:
                 if marker not in (process / "environ").read_bytes().split(b"\0"):
                     continue
-                identity = self.world_process_identity(process)
+                identity = self.process_identity(process)
                 if identity is not None:
                     yield process, identity
             except OSError:
@@ -567,12 +638,12 @@ class Simulator:
             process = self.processes.get(key)
         if process is None:
             return False
-        return process.poll() is None or (key == "world" and next(self.world_processes(), None) is not None)
+        return process.poll() is None or next(self.managed_processes(key), None) is not None
 
     def active(self, key, graph):
         if key == "master":
             return self.owned(key) or graph.online
-        if key == "manual" and (NODES["tracker"] | NODES["core"]) & graph.nodes:
+        if key == "manual" and (self.owned("core_controller") or (NODES["tracker"] | NODES["core"]) & graph.nodes):
             return self.owned(key)
         if key == "tracker" and NODES["core"] & graph.nodes:
             return self.owned(key)
@@ -587,8 +658,7 @@ class Simulator:
 
     def spawn(self, key, command):
         env = {**os.environ, "PYTHONUNBUFFERED": "1"} if key == "master" else self.environment()
-        if key == "world":
-            env = {**env, "INDOORUAV_SIM_WORLD": self.world_owner}
+        env = {**env, "INDOORUAV_SIM_OWNER": f"{self.process_owner}:{key}"}
         if self.owned(key):
             raise RuntimeError(f"{LABELS[key]}已经由本窗口启动")
         with tempfile.NamedTemporaryFile(prefix=f"{key}-", suffix=".log", dir=self.output, delete=False) as log:
@@ -730,8 +800,8 @@ class Simulator:
             command = self.control_command(key, graph, map_name, route_name, xy, z, avoidance_modes=avoidance_modes)
         if key == "core":
             with self.samples_lock:
-                self.samples.pop("core", None)
-                self.samples.pop("core_stage", None)
+                for sample in ("core", "core_stage", "forward_pause", "obstacle_pause"):
+                    self.samples.pop(sample, None)
         if key in ("world", "mavros"):
             with self.samples_lock:
                 self.shutdown_landed = False
@@ -745,7 +815,16 @@ class Simulator:
                 # A standalone rosmaster has no run ID until its first launch.
                 run_id = str(uuid.uuid4())
             command[1:1] = ["--wait", "--run_id", run_id]
-        self.spawn(key, command)
+        if key == "core":
+            pose_args = [arg for arg in command if arg.startswith(("start_x:=", "start_y:=", "takeoff_altitude:="))]
+            self.spawn("core_controller", [*command[:4], "indooruav_simulate", "metro_sim_controller.launch", *pose_args])
+            command.append("start_controller:=false")
+        try:
+            self.spawn(key, command)
+        except (RuntimeError, OSError):
+            if key == "core":
+                self.terminate("core_controller")
+            raise
         if key == "recorder":
             required = {RECORDER + "/" + action for action in
                         ("record", "record_transition", "save", "clear", "auto_record_start", "auto_record_stop")}
@@ -899,10 +978,10 @@ class Simulator:
                 self.require_localized(graph)
         if owner == "core":
             phase = self.core_state(graph)
-            expected = {"mission": "Await", "pause": "Cruise", "resume": "Paused"}[action]
+            expected = {"mission": "Await", "pause": "Cruise", "resume": "Paused", "return": "Paused"}[action]
             if phase is None or phase.data != expected:
                 raise RuntimeError(f"Core 未处于 {expected}")
-            if action == "resume":
+            if action in ("resume", "return"):
                 if not self.offboard():
                     raise RuntimeError("等待新鲜的 PX4 OFFBOARD 反馈")
                 self.require_localized(graph, self.control_paths[owner][0])
@@ -983,32 +1062,10 @@ class Simulator:
             return
         self.publish_velocity(self.velocity)
 
-    def terminate_world(self, process):
-        # roslaunch puts Gazebo's nodes in their own sessions. Follow the marker
-        # inherited at exec even if those processes outlive the roslaunch leader.
-        if process.poll() is None:
-            process.send_signal(signal.SIGINT)
-            self.wait_for_world(process, 10)
-        for sig, timeout in ((signal.SIGTERM, 3), (signal.SIGKILL, 2)):
-            remaining = list(self.world_processes())
-            if not remaining:
-                break
-            for child, identity in remaining:
-                try:
-                    if self.world_process_identity(child) == identity:
-                        os.kill(int(child.name), sig)
-                except ProcessLookupError:
-                    continue
-                except FileNotFoundError:
-                    continue
-            self.wait_for_world(process, timeout)
-        if process.poll() is None or next(self.world_processes(), None) is not None:
-            raise RuntimeError("仍有本窗口启动的 Gazebo/PX4 进程未退出，请重试停止")
-
-    def wait_for_world(self, process, timeout):
+    def wait_for_processes(self, key, process, timeout):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if process.poll() is not None and next(self.world_processes(), None) is None:
+            if process.poll() is not None and next(self.managed_processes(key), None) is None:
                 return
             time.sleep(0.1)
 
@@ -1017,29 +1074,62 @@ class Simulator:
             process = self.processes.get(key)
         if process is None:
             return
-        if key == "world":
-            self.terminate_world(process)
-        else:
-            for sig, timeout in ((signal.SIGINT, 10), (signal.SIGTERM, 3), (signal.SIGKILL, 1)):
+        # roslaunch can put children in separate sessions. Follow the marker
+        # inherited at exec even if they outlive the roslaunch leader.
+        if process.poll() is None:
+            process.send_signal(signal.SIGINT)
+            self.wait_for_processes(key, process, 10)
+        for sig, timeout in ((signal.SIGTERM, 3), (signal.SIGKILL, 2)):
+            remaining = list(self.managed_processes(key))
+            if not remaining:
+                break
+            for child, identity in remaining:
                 try:
-                    os.killpg(process.pid, sig)
-                except ProcessLookupError:
-                    break
-                try:
-                    process.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
+                    if self.process_identity(child) == identity:
+                        os.kill(int(child.name), sig)
+                except (ProcessLookupError, FileNotFoundError):
                     continue
-                # A roslaunch leader can exit before a remaining process in its group.
-                try:
-                    os.killpg(process.pid, 0)
-                except ProcessLookupError:
-                    break
+            self.wait_for_processes(key, process, timeout)
+        if process.poll() is None or next(self.managed_processes(key), None) is not None:
+            raise RuntimeError(f"仍有本窗口启动的{LABELS[key]}进程未退出，请重试停止")
         with self.process_lock:
             self.processes.pop(key, None)
         self.log(f"停止本窗口启动的 {LABELS[key]}")
 
+    def end_core(self):
+        if not self.owned("core") or not self.owned("core_controller"):
+            raise RuntimeError("结束巡检需由本窗口启动 Core 和仿真控制器")
+        graph = self.require_graph()
+        for name in (TRACKER + "/stop", CONTROLLER + "/hover"):
+            if name not in graph.services:
+                raise RuntimeError(f"等待服务 {name}")
+        self.service(TRACKER + "/stop", timeout=3)
+        self.service(CONTROLLER + "/hover", timeout=3)
+        self.terminate("core")
+        self.log("Core 巡检已结束，仿真控制器继续运行")
+
+    def end_simulation(self):
+        if not self.owned("world"):
+            raise RuntimeError("直接结束仿真只适用于本窗口启动的 Gazebo / PX4 SITL")
+        self.stop_simulation_processes(self.read_graph(), force=True)
+        with self.samples_lock:
+            self.samples.clear()
+            self.fcu_seen = False
+            self.mavros_ground_stop = False
+            self.shutdown_landed = False
+            self.shutdown_land_after = None
+        self.reloc = None
+
     def stop(self, key):
-        if not self.owned(key):
+        stopping_retained_controller = key == "core" and self.owned("core_controller")
+        if not self.owned(key) and not stopping_retained_controller:
+            if key == "localize":
+                graph = self.require_graph()
+                if self.active(key, graph):
+                    raise RuntimeError("外部定位由原启动入口管理")
+                self.reloc = None
+                self.log("定位未运行")
+                return
             if key == "master" and self.read_graph().online:
                 raise RuntimeError("外部 ROS Master 由原终端管理")
             raise RuntimeError("该进程不是本窗口启动的")
@@ -1062,6 +1152,8 @@ class Simulator:
             if self.recorder_dirty:
                 raise RuntimeError("内存中有未保存航点。请先保存，或确认清空")
         self.terminate(key)
+        if stopping_retained_controller:
+            self.terminate("core_controller")
         if key == "mavros":
             self.mavros_ground_stop = True
         if key == "world":
@@ -1073,22 +1165,29 @@ class Simulator:
         if key == "localize":
             self.reloc = None
 
-    def close(self):
+    def stop_simulation_processes(self, graph, *, force=False):
         keys = ("recorder", *CONTROL, "mapping", "localize", "relay", "mavros", "world")
-        graph = self.read_graph()
-        if any(self.owned(key) for key in keys[1:]) and self.fcu_seen:
+        if not force and any(self.owned(key) for key in keys[1:]) and self.fcu_seen:
             self.require_grounded_for_shutdown(graph)
-        if self.owned("recorder"):
-            self.stop("recorder")
-        # Check the dependencies before stopping MAVROS, which supplies the ground feedback.
+        # Preserve components attached from an external ROS launch.
         for key in keys[1:]:
             if self.owned(key):
                 for dependent in DEPENDENTS.get(key, ()):
                     if self.active(dependent, graph) and not self.owned(dependent):
                         raise RuntimeError(f"{LABELS[dependent]}在窗口外启动，仍依赖 {LABELS[key]}")
+        if self.owned("recorder"):
+            if force:
+                if self.recorder_dirty:
+                    raise RuntimeError("内存中有未保存航点。请先保存，或确认清空")
+                self.terminate("recorder")
+            else:
+                self.stop("recorder")
         for key in keys[1:]:
             if self.owned(key):
                 self.terminate(key)
+
+    def close(self):
+        self.stop_simulation_processes(self.read_graph())
         if self.owned("master"):
             others = self.read_graph().nodes - {"/sim_launcher", "/rosout"}
             if others:

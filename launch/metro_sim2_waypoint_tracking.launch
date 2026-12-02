@@ -7,6 +7,7 @@
   <arg name="takeoff_altitude" default="2.274"/>
   <arg name="start_x" default="0.106"/>
   <arg name="start_y" default="0.060"/>
+  <arg name="start_controller" default="true"/>
   <arg name="cruise_complete_service" default="/indooruav_controller/controller_simulate/hover"/>
   <arg name="return_complete_service" default="/indooruav_controller/controller_simulate/hover"/>
   <arg name="config_file" default="$(find indooruav_waypoint)/config/config.yaml"/>
@@ -25,7 +26,7 @@
   <node pkg="indooruav_simulate" type="metro_sim_stop_action_ack.py"
         name="metro_sim_stop_action_ack" output="screen"/>
 
-  <include file="$(find indooruav_simulate)/launch/metro_sim_controller.launch">
+  <include if="$(arg start_controller)" file="$(find indooruav_simulate)/launch/metro_sim_controller.launch">
     <arg name="takeoff_altitude" value="$(arg takeoff_altitude)"/>
     <arg name="start_x" value="$(arg start_x)"/>
     <arg name="start_y" value="$(arg start_y)"/>
