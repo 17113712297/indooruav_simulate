@@ -8,6 +8,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -40,7 +41,7 @@ RECORDER = "/indooruav_controller/waypoint_recorder"
 MANUAL_INPUT = "/sim_launcher/manual/cmd_vel"
 CONTROL = ("manual", "tracker", "core")
 SETPOINTS = (MAVROS + "/setpoint_velocity/cmd_vel", MAVROS + "/setpoint_raw/local")
-DEFAULT_ROUTE = "metro_sim2_north_corridor.yaml"
+DEFAULT_ROUTE = "fangz1.yaml"
 DEFAULT_MAP = "metro_sim2.pcd"
 FRESH_POSE = 0.5
 LABELS = {
@@ -141,43 +142,70 @@ env -0
 
 
 def convert_map(pcd, route, scripts, output):
+    from PIL import Image
+
     stops = route_stops(route)
-    folder = Path(tempfile.mkdtemp(prefix="map2d-", dir=output))
-    image, pixels, transform = (folder / name for name in ("map.png", "stop_pixels.yaml", "transform.yaml"))
-    derived = folder / "route_for_projection.yaml"
     source = yaml.safe_load(route.read_text(encoding="utf-8"))
     source["map3d_name"] = pcd.stem
     for waypoint in source["waypoints"]:
         for key in ("x", "y", "z", "yaw_deg"):
             waypoint[key] = float(waypoint[key])
-    derived.write_text(yaml.safe_dump(source, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    with (folder / "conversion.log").open("w", encoding="utf-8") as log:
-        for command in (
-            [scripts / "pcd_to_2d.py", derived, "--pcd", pcd, "--output", image, "--transform", transform],
-            [scripts / "odometry_to_pixel_offline.py", derived, "--output", pixels, "--sequence"],
-        ):
-            if command[0].name == "odometry_to_pixel_offline.py":
-                from PIL import Image
-                with Image.open(image) as png:
-                    png.verify()
-                meta = yaml.safe_load(transform.read_text(encoding="utf-8"))
-                keys = ("map2d_scale_x", "map2d_scale_y", "map2d_origin_px_x",
-                        "map2d_origin_px_y", "map2d_rotation_deg")
-                values = tuple(float(meta[key]) for key in keys)
-                if not all(map(math.isfinite, values)) or min(values[:2]) <= 0:
-                    raise RuntimeError("二维地图的坐标变换无效")
-                source.update(meta)
-                derived.write_text(yaml.safe_dump(source, sort_keys=False, allow_unicode=True), encoding="utf-8")
-            result = subprocess.run([sys.executable, *map(str, command)], stdout=log,
+
+    folder = Path(tempfile.mkdtemp(prefix="map2d-", dir=output))
+    image, pixels, transform = (folder / name for name in ("map.png", "stop_pixels.yaml", "transform.yaml"))
+    log_path = folder / "conversion.log"
+    with tempfile.TemporaryDirectory(prefix="legacy-", dir=folder) as temp, log_path.open("w", encoding="utf-8") as log:
+        stage = Path(temp)
+        (stage / "scripts").mkdir()
+        (stage / "map3d").mkdir()
+        (stage / "map3d" / pcd.name).symlink_to(pcd.resolve())
+        projection = stage / "scripts/pcd_to_2d.py"
+        shutil.copyfile(scripts / projection.name, projection)
+        derived = stage / route.name
+        derived.write_text(yaml.safe_dump(source, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+        def run(script, *arguments):
+            result = subprocess.run([sys.executable, str(script), *map(str, arguments)], stdout=log,
                                     stderr=subprocess.STDOUT, timeout=120)
             if result.returncode:
-                raise RuntimeError(f"二维地图生成失败。查看 {folder / 'conversion.log'}")
-    entries = yaml.safe_load(pixels.read_text(encoding="utf-8"))
-    if (len(entries) != len(stops)
-            or any(not all(math.isfinite(entry[key]) for key in ("px", "py")) for entry in entries)):
-        raise RuntimeError(f"停留点像素坐标与航线不匹配。查看 {folder}")
+                raise RuntimeError(f"二维地图生成失败。查看 {log_path}")
+
+        # The legacy map script writes relative to its own directory and updates its input YAML.
+        run(projection, derived)
+        legacy_image = stage / "map2d" / f"{derived.stem}.png"
+        if not legacy_image.is_file():
+            raise RuntimeError(f"二维地图脚本未生成 PNG。查看 {log_path}")
+        with Image.open(legacy_image) as png:
+            width, height = png.size
+            png.verify()
+        updated = yaml.safe_load(derived.read_text(encoding="utf-8"))
+        keys = ("map2d_scale_x", "map2d_scale_y", "map2d_origin_px_x",
+                "map2d_origin_px_y", "map2d_rotation_deg")
+        sx, sy, ox, oy, rotation = (float(updated[key]) for key in keys)
+        if not all(map(math.isfinite, (sx, sy, ox, oy, rotation))) or min(sx, sy) <= 0:
+            raise RuntimeError("二维地图的坐标变换无效")
+
+        # The old metadata assumes that the map fills the PNG. Equal aspect
+        # centers the plot and adds padding when the canvas aspect differs.
+        scale = max(sx, sy)
+        origin_x = width / 2 + (ox - width / 2) * sx / scale
+        origin_y = height / 2 + (oy - height / 2) * sy / scale
+        values = (scale, scale, origin_x, origin_y, rotation)
+        meta = dict(zip(keys, values))
+        updated.update(meta)
+        derived.write_text(yaml.safe_dump(updated, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+        legacy_pixels = stage / "pixels.txt"
+        run(scripts / "odometry_to_pixel_offline.py", derived, "--output", legacy_pixels)
+        rows = legacy_pixels.read_text(encoding="utf-8").splitlines()
+        entries = yaml.safe_load("\n".join(f"- {row}" for row in rows if row.strip())) or []
+        if (len(entries) != len(stops)
+                or any(not all(math.isfinite(entry[key]) for key in ("px", "py")) for entry in entries)):
+            raise RuntimeError(f"停留点像素坐标与航线不匹配。查看 {folder}")
+
+        legacy_image.replace(image)
+        pixels.write_text(yaml.safe_dump(entries, sort_keys=False), encoding="utf-8")
     meta.update(pcd=str(pcd), route=str(route), image=image.name, stop_pixels=pixels.name)
-    derived.unlink()
     transform.write_text(yaml.safe_dump(meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return folder, values
 
@@ -227,7 +255,7 @@ class Simulator:
         self.manual_enabled = False
         self.velocity = (0.0, 0.0, 0.0, 0.0)
         self.recorder_path = None
-        self.recorder_saved_revision = None
+        self.recorder_dirty = False
         self.recorder_auto = False
         self.reloc = None
         self.reloc_check_time = 0.0
@@ -525,10 +553,10 @@ class Simulator:
                 raise RuntimeError("航点文件已存在。选择明确续录或另取文件名")
             period = bounded(interval, "自动录制间隔（秒）", 0.5, 300.0)
             command = ["roslaunch", "indooruav_simulate", "sim_waypoint_recorder.launch",
-                       f"waypoints:={path}", f"map3d_name:={pcd.stem}", f"interval:={period}",
+                       f"waypoints:={path}", f"interval:={period}",
                        f"resume:={str(resume).lower()}"]
             self.recorder_path = path
-            self.recorder_saved_revision = None
+            self.recorder_dirty = False
             self.recorder_auto = False
         else:
             command = self.control_command(key, graph, map_name, route_name, xy, z)
@@ -537,14 +565,11 @@ class Simulator:
                 self.samples.pop("core", None)
         self.spawn(key, command)
         if key == "recorder":
+            required = {RECORDER + "/" + action for action in
+                        ("record", "save", "clear", "auto_record_start", "auto_record_stop")}
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and self.owned(key):
-                if RECORDER + "/record_transition" in self.require_graph().services:
-                    try:
-                        self.recorder_saved_revision = self.record_state()["revision"]
-                    except RuntimeError:
-                        self.terminate(key)
-                        raise
+                if required.issubset(self.require_graph().services):
                     return
                 time.sleep(0.2)
             self.terminate(key)
@@ -569,7 +594,7 @@ class Simulator:
         if key == "manual":
             if self.pose(self.manual_source) is None:
                 raise RuntimeError("等待手动飞行所需的里程计")
-            return ["roslaunch", "indooruav_controller", "metro_sim_controller.launch",
+            return ["roslaunch", "indooruav_simulate", "metro_sim_controller.launch",
                     f"odometry_topic:={topic}", f"odometry_frame:={frame}",
                     f"cmd_vel:={MANUAL_INPUT}", "relative_takeoff:=true", "takeoff_altitude:=1.0"]
         route = self.selected(self.routes, route_name, ".yaml")
@@ -581,8 +606,8 @@ class Simulator:
         altitude = bounded(altitude, "首停留点高度（米）", 0.3, 10.0)
         horizontal = bounded(xy, "水平巡航速度（m/s）", 0.05, 1.0)
         vertical = bounded(z, "升降巡航速度（m/s）", 0.05, 0.5)
-        command = (["roslaunch", "indooruav_simulate", "metro_sim2_core.launch"] if key == "core" else
-                   ["roslaunch", "indooruav_waypoint", "metro_sim2_waypoint_tracking.launch"])
+        launch_file = "metro_sim2_core.launch" if key == "core" else "metro_sim2_waypoint_tracking.launch"
+        command = ["roslaunch", "indooruav_simulate", launch_file]
         self.control_paths[key] = pcd.name, route.name, horizontal, vertical
         self.control_route_hashes[key] = hashlib.sha256(route.read_bytes()).digest()
         return command + [f"waypoints:={route}", f"xy_speed:={horizontal}", f"z_speed:={vertical}",
@@ -622,10 +647,6 @@ class Simulator:
         self.log(f"保存地图 {destination}")
         return destination.name
 
-    def record_state(self):
-        return self.service(RECORDER + "/record_transition", {"action": "state",
-                            "expected_revision": "", "request_id": ""})
-
     def record(self, action):
         if not self.owned("recorder"):
             raise RuntimeError("先由本窗口启动录制器")
@@ -635,8 +656,6 @@ class Simulator:
             if any(self.owned(key) and paths[1] == self.recorder_path.name
                    for key, paths in self.control_paths.items()):
                 raise RuntimeError("这条航线正由飞行入口使用。请先结束飞行并关闭该入口")
-            if not self.record_state()["waypoint_count"]:
-                raise RuntimeError("当前没有航点可以保存")
         if action in ("record", "auto_record_start"):
             self.require_localized(self.require_graph())
         result = self.service(RECORDER + "/" + action)
@@ -645,10 +664,10 @@ class Simulator:
             self.recorder_auto = True
         elif action == "auto_record_stop":
             self.recorder_auto = False
-        state = self.record_state()
-        if action == "save":
-            self.recorder_saved_revision = state["revision"]
-        return state["waypoint_count"]
+        if action in ("record", "auto_record_start"):
+            self.recorder_dirty = True
+        elif action in ("save", "clear"):
+            self.recorder_dirty = False
 
     def require_control(self, owner, graph):
         if not self.owned(owner) or self.flight_conflicts(graph, owner):
@@ -791,8 +810,7 @@ class Simulator:
             raise RuntimeError("等待 PX4 新鲜着地上锁反馈。可先通过 QGC 降落")
         if key == "recorder":
             self.record("auto_record_stop")
-            state = self.record_state()
-            if state["revision"] != self.recorder_saved_revision and state["waypoint_count"]:
+            if self.recorder_dirty:
                 raise RuntimeError("内存中有未保存航点。请先保存，或确认清空")
         self.terminate(key)
         if key == "mavros":

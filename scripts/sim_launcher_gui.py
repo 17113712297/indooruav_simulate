@@ -160,7 +160,7 @@ class Launcher:
         self.button(recorder, "清空内存", self.clear_route, 3, 3)
         ttk.Label(recorder, textvariable=self.record_status, wraplength=470).grid(
             row=4, column=0, columnspan=4, sticky="w", padx=4)
-        ttk.Label(recorder, text="手动录制为停留点，自动录制为穿越点。首末停留点以外的穿越点会被裁剪。",
+        ttk.Label(recorder, text="手动录制为停留点，自动录制为穿越点。跟踪时使用首末停留点之间的航点。",
                   wraplength=430).grid(row=5, column=0, columnspan=4, sticky="w", padx=4)
         maps = ttk.Labelframe(page, text="二维地图", padding=7)
         maps.pack(fill="both", expand=True, pady=(8, 0))
@@ -276,12 +276,10 @@ class Launcher:
         self.submit("保存三维地图", lambda: self.sim.save_map(name), saved)
 
     def record(self, action):
-        def recorded(count):
-            self.command_status.set(f"内存航点数 {count}")
-            if action == "save":
-                self.refresh_files()
-                self.route.set(self.sim.recorder_path.name)
-        self.submit("航点录制", lambda: self.sim.record(action), recorded)
+        def saved(_):
+            self.refresh_files()
+            self.route.set(self.sim.recorder_path.name)
+        self.submit("航点录制", lambda: self.sim.record(action), saved if action == "save" else None)
 
     def clear_route(self):
         if messagebox.askyesno("清空内存", "清空当前内存航点？已经保存的 YAML 会保留。"):

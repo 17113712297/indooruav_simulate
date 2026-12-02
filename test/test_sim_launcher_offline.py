@@ -9,8 +9,10 @@ from types import SimpleNamespace
 import sys
 import unittest
 from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import rospy
+import yaml
 from geometry_msgs.msg import Point
 from nav_msgs.msg import Odometry
 from rosgraph_msgs.msg import Clock
@@ -18,7 +20,7 @@ from rosgraph_msgs.msg import Clock
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import metro_sim2_core_bridge as bridge
-from sim_launcher_runtime import CORE, MANUAL_INPUT, SETPOINTS, RosGraph, Simulator
+from sim_launcher_runtime import CORE, DEFAULT_ROUTE, MANUAL_INPUT, RECORDER, SETPOINTS, RosGraph, Simulator, convert_map
 
 
 class LauncherTests(unittest.TestCase):
@@ -108,17 +110,30 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.sim.save_map("../outside")
 
-    def test_unsaved_recording_blocks_stop(self):
+    def test_legacy_record_save_and_stop_preserve_unsaved_check(self):
         self.sim.owned.side_effect = lambda key: key == "recorder"
         self.sim.require_graph = Mock(return_value=RosGraph(online=True))
-        self.sim.record = Mock()
-        self.sim.record_state = Mock(return_value={"revision": "changed", "waypoint_count": 2})
-        self.sim.recorder_saved_revision = "last-save"
+        self.sim.require_localized = Mock()
+        self.sim.recorder_dirty = False
+        self.sim.recorder_auto = False
+        self.sim.recorder_path = Path("route.yaml")
+        self.sim.control_paths = {}
         self.sim.terminate = Mock()
-        with self.assertRaises(RuntimeError):
+
+        def legacy_trigger(name, request=None):
+            self.assertIn(name, {
+                RECORDER + "/record",
+                RECORDER + "/auto_record_stop",
+                RECORDER + "/save",
+            }, "The legacy recorder only exposes Trigger services")
+            return {"success": True, "message": "ok"}
+
+        self.sim.service = legacy_trigger
+        self.sim.record("record")
+        with self.assertRaisesRegex(RuntimeError, "未保存航点"):
             self.sim.stop("recorder")
         self.sim.terminate.assert_not_called()
-        self.sim.record_state.return_value["revision"] = "last-save"
+        self.sim.record("save")
         self.sim.stop("recorder")
         self.sim.terminate.assert_called_once_with("recorder")
 
@@ -157,6 +172,59 @@ waypoints:
 """
 
 
+class LegacyMapConversionTests(unittest.TestCase):
+    def test_legacy_scripts_preserve_source_and_align_padded_image(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            output = root / "output"
+            output.mkdir()
+            pcd = root / "selected.pcd"
+            pcd.write_bytes(b"selected PCD fixture")
+            route = root / "route.yaml"
+            source = "map3d_name: original\nwaypoints: [{x: 1, y: 1, z: 1, yaw_deg: 0, stop: true}]\n"
+            route.write_text(source, encoding="utf-8")
+            (scripts / "pcd_to_2d.py").write_text("""
+from pathlib import Path
+import sys
+from PIL import Image
+import yaml
+
+_, argument = sys.argv
+route = Path(argument)
+data = yaml.safe_load(route.read_text())
+base = Path(__file__).parent.parent
+assert (base / 'map3d' / (data['map3d_name'] + '.pcd')).read_bytes() == b'selected PCD fixture'
+out = base / 'map2d'
+out.mkdir(exist_ok=True)
+Image.new('RGB', (300, 200)).save(out / (route.stem + '.png'))
+data.update(map2d_scale_x=0.02, map2d_scale_y=0.01,
+            map2d_origin_px_x=100.0, map2d_origin_px_y=60.0, map2d_rotation_deg=0.0)
+route.write_text(yaml.safe_dump(data))
+""", encoding="utf-8")
+            (scripts / "odometry_to_pixel_offline.py").write_text(r"""
+from pathlib import Path
+import sys
+import yaml
+
+_, argument, flag, output = sys.argv
+assert flag == '--output'
+data = yaml.safe_load(Path(argument).read_text())
+wp = data['waypoints'][0]
+px = data['map2d_origin_px_x'] + wp['x'] / data['map2d_scale_x']
+py = data['map2d_origin_px_y'] - wp['y'] / data['map2d_scale_y']
+Path(output).write_text(f'{{px: {px}, py: {py}}}\n')
+""", encoding="utf-8")
+
+            folder, transform = convert_map(pcd, route, scripts, output)
+            self.assertEqual(transform, (0.02, 0.02, 100.0, 80.0, 0.0))
+            self.assertEqual(yaml.safe_load((folder / "stop_pixels.yaml").read_text()), [{"px": 150.0, "py": 30.0}])
+            self.assertEqual(route.read_text(encoding="utf-8"), source)
+            self.assertEqual(pcd.read_bytes(), b"selected PCD fixture")
+            self.assertTrue((folder / "map.png").is_file())
+
+
 class CoreRouteTests(unittest.TestCase):
     def test_offset_route_lands_at_last_stop(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -184,12 +252,20 @@ class CoreRouteTests(unittest.TestCase):
         core._on_phase(SimpleNamespace(data="Land"))
         self.assertEqual(core.landing_stop, stops[0])
 
-    def test_existing_metro_route_is_three_stops(self):
-        waypoint = SCRIPTS.parents[1] / "indooruav_waypoint/waypoints/metro_sim2_north_corridor.yaml"
+    def test_default_route_and_launch_start_match_fangz1(self):
+        waypoint = SCRIPTS.parents[1] / "indooruav_waypoint/waypoints/fangz1.yaml"
         stops = bridge.route_stops(waypoint)
-        self.assertEqual(len(stops), 3)
-        self.assertEqual(stops[0], (0, 0, 1.8))
-        self.assertEqual(stops[-1], (0, 0, 1.8))
+        self.assertEqual(len(stops), 12)
+        self.assertEqual(stops[0], (0.106, 0.060, 2.274))
+        self.assertEqual(stops[-1], (0.198, -0.738, 2.111))
+        self.assertEqual(DEFAULT_ROUTE, waypoint.name)
+        for name in ("metro_sim2_waypoint_tracking.launch", "metro_sim2_core.launch"):
+            with self.subTest(launch=name):
+                launch = ElementTree.parse(SCRIPTS.parent / "launch" / name)
+                defaults = {arg.attrib["name"]: arg.attrib["default"] for arg in launch.findall("arg")}
+                self.assertEqual(Path(defaults["waypoints"]).name, waypoint.name)
+                self.assertEqual(tuple(float(defaults[key]) for key in
+                                       ("start_x", "start_y", "takeoff_altitude")), stops[0])
 
 
 if __name__ == "__main__":

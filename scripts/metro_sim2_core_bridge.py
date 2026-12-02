@@ -64,13 +64,13 @@ class MetroCoreBridge:
         self.lock = threading.Lock()
         self.samples = {}
         self.phase = None
-        route = Path(rospy.get_param("~waypoints", "waypoints/metro_sim2_north_corridor.yaml"))
+        route = Path(rospy.get_param("~waypoints", "waypoints/fangz1.yaml"))
         if not route.is_absolute():
             route = Path(rospkg.RosPack().get_path("indooruav_waypoint")) / route
         stops = route_stops(route)
         self.first_stop, self.last_stop = stops[0], stops[-1]
         self.stop_count = len(stops)
-        self.takeoff_altitude = rospy.get_param("~takeoff_altitude", 1.8)
+        self.takeoff_altitude = rospy.get_param("~takeoff_altitude", self.first_stop[2])
         self.landing_stop = self.last_stop
         self.preflight_approved = False
         self.photo_stops = None

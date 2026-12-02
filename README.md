@@ -10,7 +10,7 @@
 | 飞控与传感器桥接 | [px4.launch](launch/px4.launch) 启动 MAVROS，操控页将速度指令坐标系设为 `LOCAL_NED`。[lidar_transfer.py](scripts/lidar_transfer.py) 把 `/Odometry` 转给 MAVROS 的视觉位姿接口，并将 MAVROS IMU 数据转发到 `/livox/imu`。 |
 | 三维建图与定位 | 操控页调用 `indooruav_localize` 建图、保存 PCD，或加载已有 PCD 做重定位。定位成功后，航点录制和跟踪使用 `map` 坐标系下的 `/Odometry_global`。 |
 | 航点录制与二维地图 | [sim_waypoint_recorder.launch](launch/sim_waypoint_recorder.launch) 支持新建和续录。手动记录停留点，自动录制穿越点。可用所选 PCD 和航线生成二维地图、停留点像素坐标和坐标变换。 |
-| 手动飞行与独立跟踪 | 手动飞行可起降、点按调速和归零悬停。独立跟踪由 `indooruav_waypoint` 执行所选航线，支持执行、暂停、继续和显式降落。 |
+| 手动飞行与独立跟踪 | [手飞启动配置](launch/metro_sim_controller.launch) 接入仿真控制器，支持起降、点按调速和归零悬停。[独立跟踪启动配置](launch/metro_sim2_waypoint_tracking.launch) 调用 `indooruav_waypoint` 执行所选航线，支持执行、暂停、继续和显式降落。 |
 | Core 巡检 | [metro_sim2_core.launch](launch/metro_sim2_core.launch) 接入 Core 状态机和航点跟踪。[仿真桥接](scripts/metro_sim2_core_bridge.py) 处理起飞、末停留点降落、媒体动作回执及任务完成。当前拍照录像使用模拟回执，三个航段的避障开关均为 `off`，见 [Core 仿真配置](config/metro_sim2_core.yaml)。 |
 
 [操控页脚本](scripts/sim_launcher_gui.py) 提供四个操作页和实时日志。[运行模块](scripts/sim_launcher_runtime.py) 管理 ROS Master、仿真时钟和子进程，检查定位和飞控反馈，并让手飞、独立跟踪和 Core 三个控制入口互斥。
@@ -33,7 +33,7 @@ rosrun indooruav_simulate sim_launcher_gui.py
 ## 操控页使用流程
 
 1. 在「环境与地图」依次启动 Gazebo / PX4 SITL、MAVROS 和雷达 / IMU 桥接。需要新地图时启动建图，保存 PCD 到 `indooruav_localize/map3d`。使用现有地图时选择 `metro_sim2.pcd` 并启动定位，等待重定位成功和新鲜的全局里程计。切换建图和定位时先停止当前节点。
-2. 在「录制与二维地图」选择已有航线，或创建、续录航线。录制时先后标记首末停留点，两点之外的穿越点会在保存时裁掉。自动录制默认每 3 仿真秒记一个穿越点，保存会结束自动录制。航线 YAML 存在 `indooruav_waypoint/waypoints`，默认示例为 `metro_sim2_north_corridor.yaml`。
+2. 在「录制与二维地图」选择已有航线，或创建、续录航线。录制时标记首末停留点，跟踪时使用两点之间的航点。自动录制默认每 3 仿真秒记一个穿越点，保存会结束自动录制。旧版录制器按原规则重写航线文件，并从 `indooruav_localize/config/localize.yaml` 读取 `map3d_name`。录制时请选择与该配置一致的 PCD。航线 YAML 存在 `indooruav_waypoint/waypoints`，默认为与 `metro_sim2.pcd` 配套的 `fangz1.yaml`。
 3. 手飞时，在「手动飞行」启动控制器，显式起飞后点击「启用点按」。方向按钮累加速度，需要悬停时点击「归零悬停」。使用独立跟踪时，在「任务飞行」启动独立跟踪，起飞后点击「执行 / 继续」，结束后显式降落。
 4. 执行完整巡检时，在「任务飞行」启动 Core，等状态到 `Await` 后点击「开始任务」。Core 依次执行起飞、巡航和降落，在末停留点附近着地。默认水平、升降巡航限速分别为 `0.35 m/s`、`0.20 m/s`，修改后重启相应控制入口。
 5. 确认 PX4 已着地且解除武装后，停止飞行入口和录制器，再依次停止建图或定位、桥接、MAVROS、Gazebo。进程日志、二维地图和像素坐标成果写入项目的 `outputs/sim_launcher/<会话目录>`。
@@ -46,9 +46,9 @@ rosrun indooruav_simulate sim_launcher_gui.py
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -B -m unittest discover -s src/indooruav_simulate/test -p test_sim_launcher_offline.py -v
 ```
 
-## 地铁三航点 Core 命令行联调
+## 地铁 Core 命令行联调
 
-在每个终端加载「快速开始」中的 ROS 环境，并按本机 PX4 安装配置 Gazebo 环境。在同一个 ROS master 下依次启动，分别保留这些终端。若独立航点测试仍在运行，先确认 PX4 已在地面并上锁，再关闭其 `metro_sim2_waypoint_tracking.launch`。两种入口共用跟踪器和控制器的节点名称。
+在每个终端加载「快速开始」中的 ROS 环境，并按本机 PX4 安装配置 Gazebo 环境。在同一个 ROS master 下依次启动，分别保留这些终端。若独立航点测试仍在运行，先确认 PX4 已在地面并上锁，再关闭其 `metro_sim2_waypoint_tracking.launch`。两种入口共用跟踪器和控制器的节点名称。默认航线 `fangz1.yaml` 在 `map` 坐标下的首停留点为 `(0.106, 0.060, 2.274) m`。命令行的默认起点和起飞高度取这个点。
 
 ```bash
 roslaunch indooruav_simulate msg_MID360.launch world:="$(rospack find indooruav_simulate)/worlds/metro_inspection_simple.world"
@@ -74,7 +74,7 @@ rostopic echo -n 1 /indooruav_core/state_machine/state
 rosservice call /indooruav_core/state_machine_event/takeoff_command '{}'
 ```
 
-验收时，`/indooruav_core/state_machine/state` 应依次发布 `CheckBeforeTakeOff`、`TakeOff`、`Cruise`、`Land`、`Await`。`/Odometry_waypointsid` 应依次发布 `1`、`2`、`3`。适配节点在日志中记录三个模拟拍照请求和媒体动作回执。末点悬停约 1.8 m 后由 Core 调用降落，日志应先出现 `Touchdown confirmed`，随后出现 `Delivered Core event land_complete`。着地以本轮 `Land` 之后 MAVROS 发布的 `landed_state: 1` 与 `armed: False` 为准。
+验收时，`/indooruav_core/state_machine/state` 应依次发布 `CheckBeforeTakeOff`、`TakeOff`、`Cruise`、`Land`、`Await`。默认 YAML 有 19 个记录点，Tracker 按当前全关模式的规则过滤后执行 14 个航点，其中 12 个为停留点。`/Odometry_waypointsid` 应按顺序发布 `1` 至 `12`，仿真桥接记录各停留点的模拟拍照请求和媒体回执。Core 在地图坐标约 `(0.198, -0.738, 2.111) m` 的末停留点请求降落，日志应先出现 `Touchdown confirmed`，随后出现 `Delivered Core event land_complete`。着地以本轮 `Land` 之后 MAVROS 发布的 `landed_state: 1` 与 `armed: False` 为准。
 
 预检失败时 Core 回到 `Await`，排除日志中的原因后可重新启动任务。起飞失败时 Core 留在 `TakeOff`，确认 PX4 已着地上锁后再重启专用入口。自动降落请求超时后 Core 留在 `Land`，继续监视着地和上锁，飞控状态可在 QGC 查看。
 

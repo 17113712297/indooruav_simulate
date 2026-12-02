@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- Use the existing metro SITL, MAVROS (LOCAL_NED), and localization. -->
+  <arg name="waypoints" default="$(find indooruav_waypoint)/waypoints/fangz1.yaml"/>
+  <arg name="xy_speed" default="0.35"/>
+  <arg name="z_speed" default="0.20"/>
+  <arg name="takeoff_altitude" default="2.274"/>
+  <arg name="start_x" default="0.106"/>
+  <arg name="start_y" default="0.060"/>
+  <arg name="cruise_complete_service" default="/indooruav_controller/controller_simulate/hover"/>
+  <arg name="return_complete_service" default="/indooruav_controller/controller_simulate/hover"/>
+  <arg name="config_file" default="$(find indooruav_waypoint)/config/config.yaml"/>
+  <include file="$(find indooruav_waypoint)/launch/bringup_waypoint_tracker.launch">
+    <arg name="config_file" value="$(arg config_file)"/>
+  </include>
+  <param name="/indooruav_waypoint/waypoint_tracker/topics/current_odometry" value="/Odometry_global"/>
+  <param name="/indooruav_waypoint/waypoint_tracker/topics/velocity_command" value="/indooruav_controller/waypoint_tracker/cmd_vel"/>
+  <param name="/indooruav_waypoint/waypoint_tracker/waypoints_file_path" value="$(arg waypoints)" type="str"/>
+  <param name="/indooruav_waypoint/waypoint_tracker/parameters/autostart" value="false"/>
+  <param name="/indooruav_waypoint/waypoint_tracker/parameters/xy_speed_mps" value="$(arg xy_speed)" type="double"/>
+  <param name="/indooruav_waypoint/waypoint_tracker/parameters/z_speed_mps" value="$(arg z_speed)" type="double"/>
+  <param name="/indooruav_waypoint/waypoint_tracker/services/cruise_complete" value="$(arg cruise_complete_service)"/>
+  <param name="/indooruav_waypoint/waypoint_tracker/services/return_complete" value="$(arg return_complete_service)"/>
+
+  <include file="$(find indooruav_simulate)/launch/metro_sim_controller.launch">
+    <arg name="takeoff_altitude" value="$(arg takeoff_altitude)"/>
+    <arg name="start_x" value="$(arg start_x)"/>
+    <arg name="start_y" value="$(arg start_y)"/>
+  </include>
+</launch>

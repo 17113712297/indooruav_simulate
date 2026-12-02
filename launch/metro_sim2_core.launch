@@ -1,15 +1,15 @@
 <?xml version="1.0"?>
 <launch>
-  <arg name="waypoints" default="$(find indooruav_waypoint)/waypoints/metro_sim2_north_corridor.yaml"/>
+  <arg name="waypoints" default="$(find indooruav_waypoint)/waypoints/fangz1.yaml"/>
   <arg name="xy_speed" default="0.35"/>
   <arg name="z_speed" default="0.20"/>
-  <arg name="takeoff_altitude" default="1.8"/>
-  <arg name="start_x" default="0.0"/>
-  <arg name="start_y" default="0.0"/>
+  <arg name="takeoff_altitude" default="2.274"/>
+  <arg name="start_x" default="0.106"/>
+  <arg name="start_y" default="0.060"/>
   <arg name="config" default="$(find indooruav_simulate)/config/metro_sim2_core.yaml"/>
 
   <!-- Gazebo, MAVROS, lidar_transfer, and localization are started separately. -->
-  <include file="$(find indooruav_waypoint)/launch/metro_sim2_waypoint_tracking.launch">
+  <include file="$(find indooruav_simulate)/launch/metro_sim2_waypoint_tracking.launch">
     <arg name="waypoints" value="$(arg waypoints)"/>
     <arg name="xy_speed" value="$(arg xy_speed)"/>
     <arg name="z_speed" value="$(arg z_speed)"/>
@@ -20,15 +20,8 @@
     <arg name="return_complete_service" value="/indooruav_core/state_machine_event/return_complete"/>
   </include>
 
-  <group>
-    <env name="SIM_CORE_ASYNC_LAND" value="1"/>
-    <include file="$(find indooruav_core)/launch/bringup_indooruav_core.launch">
-      <arg name="avoidance_config_file" value="$(arg config)"/>
-    </include>
-  </group>
+  <include file="$(find indooruav_core)/launch/bringup_indooruav_core.launch"/>
   <rosparam command="load" file="$(arg config)"/>
-  <param name="/indooruav_waypoint/waypoint_tracker/avoidance_config_file"
-         value="$(arg config)" type="str"/>
 
   <node name="metro_sim2_core_bridge" pkg="indooruav_simulate" type="metro_sim2_core_bridge.py"
         output="screen" required="true">

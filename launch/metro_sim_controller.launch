@@ -1,0 +1,38 @@
+<launch>
+  <arg name="takeoff_altitude" default="1.8"/>
+  <arg name="start_x" default="0.0"/>
+  <arg name="start_y" default="0.0"/>
+  <arg name="odometry_topic" default="/Odometry_global"/>
+  <arg name="odometry_frame" default="map"/>
+  <arg name="cmd_vel" default="/indooruav_controller/waypoint_tracker/cmd_vel"/>
+  <arg name="relative_takeoff" default="false"/>
+
+  <rosparam ns="/indooruav_controller/simulate">
+    services:
+      takeoff: /indooruav_controller/controller_simulate/takeoff
+      land: /indooruav_controller/controller_simulate/land
+      hover: /indooruav_controller/controller_simulate/hover
+    topics:
+      cmd_vel_pub: /solo_0/mavros/setpoint_velocity/cmd_vel
+      setpoint_raw_pub: /solo_0/mavros/setpoint_raw/local
+      mavros_state_sub: /solo_0/mavros/state
+      local_pose_sub: /solo_0/mavros/local_position/pose
+    mavros:
+      arming: /solo_0/mavros/cmd/arming
+      set_mode: /solo_0/mavros/set_mode
+    parameters:
+      vel_send_rate_hz: 30.0
+      warmup_setpoint_count: 100
+      takeoff_timeout_sec: 20.0
+      request_retry_sec: 1.0
+  </rosparam>
+  <param name="/indooruav_controller/simulate/parameters/takeoff_altitude" value="$(arg takeoff_altitude)" type="double"/>
+  <param name="/indooruav_controller/simulate/topics/cmd_vel_sub" value="$(arg cmd_vel)" type="str"/>
+  <node name="controller_simulate_node" pkg="indooruav_controller" type="controller_simulate_node" output="screen">
+    <param name="waypoint_odometry_topic" value="$(arg odometry_topic)"/>
+    <param name="waypoint_odometry_frame" value="$(arg odometry_frame)"/>
+    <param name="waypoint_start_x" value="$(arg start_x)" type="double"/>
+    <param name="waypoint_start_y" value="$(arg start_y)" type="double"/>
+    <param name="relative_takeoff" value="$(arg relative_takeoff)" type="bool"/>
+  </node>
+</launch>

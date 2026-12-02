@@ -1,6 +1,5 @@
 <launch>
   <arg name="waypoints"/>
-  <arg name="map3d_name"/>
   <arg name="resume" default="false"/>
   <arg name="interval" default="3.0"/>
 
@@ -10,21 +9,13 @@
       current_odometry: /Odometry_global
     services:
       record: /indooruav_controller/waypoint_recorder/record
-      record_transition: /indooruav_controller/waypoint_recorder/record_transition
       save: /indooruav_controller/waypoint_recorder/save
       clear: /indooruav_controller/waypoint_recorder/clear
       auto_record_start: /indooruav_controller/waypoint_recorder/auto_record_start
       auto_record_stop: /indooruav_controller/waypoint_recorder/auto_record_stop
-    parameters:
-      max_odometry_age_s: 0.5
   </rosparam>
   <param name="/indooruav_waypoint/waypoint_recorder/waypoints_file_path" value="$(arg waypoints)" type="str"/>
   <param name="/indooruav_waypoint/waypoint_recorder/parameters/load_existing" value="$(arg resume)" type="bool"/>
   <param name="/indooruav_waypoint/waypoint_recorder/parameters/auto_record_interval_s" value="$(arg interval)" type="double"/>
-  <node pkg="indooruav_waypoint" type="waypoint_recorder_node" name="waypoint_recorder_node" output="screen">
-    <param name="map3d_name" value="$(arg map3d_name)" type="str"/>
-    <param name="create_only" value="$(eval not arg('resume'))" type="bool"/>
-    <param name="require_existing" value="$(arg resume)" type="bool"/>
-    <param name="require_fresh_odometry" value="true"/>
-  </node>
+  <node pkg="indooruav_waypoint" type="waypoint_recorder_node" name="waypoint_recorder_node" output="screen"/>
 </launch>
