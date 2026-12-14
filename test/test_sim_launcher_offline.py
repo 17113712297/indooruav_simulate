@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Launcher checks that use ROS message types without a ROS master."""
 
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -535,7 +536,7 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(route.read_text(), "original")
             self.sim.spawn.assert_not_called()
 
-    def test_core_starts_hover_modes_only_with_a_staged_route(self):
+    def test_core_passes_modes_and_scan_ascent_to_launch(self):
         with tempfile.TemporaryDirectory() as directory:
             self.sim.routes = self.sim.maps = self.sim.output = Path(directory)
             self.sim.paths = {"simulate": SCRIPTS.parent}
@@ -554,10 +555,12 @@ class LauncherTests(unittest.TestCase):
                                                 avoidance_settings={"forward_pause_modes": dict(zip(
                                                     ("climb", "roof_cruise", "descend"), modes))})
 
-            no_hover = command(("off", "stage_avoidance", "off"))
-            self.assertFalse(any(arg.startswith("forward_obstacle_pause_config:=") for arg in no_hover))
-            with self.assertRaisesRegex(RuntimeError, "分界"):
-                command(("hover_only", "off", "off"))
+            all_off = command(("off", "off", "off"))
+            self.assertIn("forward_detour_enabled:=false", all_off)
+            self.assertFalse(any(arg.startswith("forward_obstacle_pause_config:=") for arg in all_off))
+            for modes in (("hover_only", "off", "off"), ("stage_avoidance", "off", "off")):
+                with self.assertRaisesRegex(RuntimeError, "分界"):
+                    command(modes)
             with self.assertRaises(ValueError):
                 command(("off", "off", "stage_avoidance"))
             points = yaml.safe_load(OFFSET_ROUTE)["waypoints"]
@@ -566,10 +569,39 @@ class LauncherTests(unittest.TestCase):
             points[3].update(transition="end")
             points[4]["stop"] = True
             route.write_text(yaml.safe_dump({"waypoints": points}), encoding="utf-8")
-            launch = command(("hover_only", "stage_avoidance", "hover_only"))
-            config = next(arg.split(":=", 1)[1] for arg in launch if arg.startswith("forward_obstacle_pause_config:="))
-            self.assertEqual(yaml.safe_load(Path(config).read_text())["forward_pause_modes"],
-                             {"climb": "hover_only", "roof_cruise": "stage_avoidance", "descend": "hover_only"})
+            for modes, detour, ascent in (
+                (("hover_only", "off", "hover_only"), "false", "false"),
+                (("off", "stage_avoidance", "off"), "true", "false"),
+                (("stage_avoidance", "off", "off"), "true", "true"),
+                (("stage_avoidance", "hover_only", "off"), "true", "true"),
+            ):
+                with self.subTest(modes=modes):
+                    launch = command(modes)
+                    self.assertIn(f"forward_detour_enabled:={detour}", launch)
+                    self.assertIn(f"detour_scan_ascent:={ascent}", launch)
+                    config = next(arg.split(":=", 1)[1] for arg in launch
+                                  if arg.startswith("forward_obstacle_pause_config:="))
+                    self.assertEqual(yaml.safe_load(Path(config).read_text())["forward_pause_modes"],
+                                     dict(zip(("climb", "roof_cruise", "descend"), modes)))
+
+    def test_current_build_detects_source_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.sim.workspace = workspace = Path(directory)
+            binary = workspace / "devel/lib/indooruav_waypoint/waypoint_tracker_node"
+            binary.parent.mkdir(parents=True)
+            source = workspace / "tracker.cpp"
+            source.touch()
+            binary.touch()
+            binary.chmod(0o755)
+            rules = workspace / "build/indooruav_waypoint/CMakeFiles/waypoint_tracker_node.dir/build.make"
+            rules.parent.mkdir(parents=True)
+            rules.write_text(f"{binary}: {source}\n\t@touch {binary}\n", encoding="utf-8")
+            target = ("indooruav_waypoint", "waypoint_tracker_node", "indooruav_waypoint/waypoint_tracker_node")
+            self.sim.require_current_build([target])
+            newer_ns = binary.stat().st_mtime_ns + 1_000_000_000
+            os.utime(source, ns=(newer_ns, newer_ns))
+            with self.assertRaisesRegex(RuntimeError, "catkin_make"):
+                self.sim.require_current_build([target])
 
     def test_control_uses_selected_route_start_and_speed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -782,7 +814,8 @@ class CoreRouteTests(unittest.TestCase):
         for name in ("metro_sim2_waypoint_tracking.launch", "metro_sim2_core.launch"):
             with self.subTest(launch=name):
                 launch = ElementTree.parse(SCRIPTS.parent / "launch" / name)
-                defaults = {arg.attrib["name"]: arg.attrib["default"] for arg in launch.findall("arg")}
+                defaults = {arg.attrib["name"]: arg.attrib["default"]
+                            for arg in launch.findall("arg") if "default" in arg.attrib}
                 self.assertEqual(Path(defaults["waypoints"]).name, waypoint.name)
                 self.assertEqual(tuple(float(defaults[key]) for key in
                                        ("start_x", "start_y", "takeoff_altitude")), stops[0])
@@ -831,7 +864,7 @@ class CruiseSpeedPreferencesTests(unittest.TestCase):
 
 
 class MetroVisualizationTests(unittest.TestCase):
-    def test_standalone_view_shows_the_five_requested_topics(self):
+    def test_standalone_view_shows_hover_and_detour_topics(self):
         config = yaml.safe_load((SCRIPTS.parent / "config/metro_avoidance.rviz").read_text())
         manager = config["Visualization Manager"]
         self.assertEqual(manager["Global Options"]["Fixed Frame"], "map")
@@ -842,6 +875,10 @@ class MetroVisualizationTests(unittest.TestCase):
             "/indooruav/avoidance/forward_pause/remembered_obstacles",
             "/indooruav/avoidance/forward_pause/route_corridor",
             "/indooruav/avoidance/forward_pause/inflated_body",
+            "/indooruav/avoidance/forward_detour/obstacle_points",
+            "/indooruav/avoidance/forward_detour/remembered_obstacles",
+            "/indooruav/avoidance/forward_detour/route_corridor",
+            "/indooruav/avoidance/forward_detour/inflated_body",
         })
         for topic, display in displays.items():
             expected = "rviz/Marker" if topic.endswith(("route_corridor", "inflated_body")) else "rviz/PointCloud2"

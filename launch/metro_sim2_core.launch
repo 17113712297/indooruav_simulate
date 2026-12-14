@@ -10,10 +10,16 @@
   <arg name="start_controller" default="true"/>
   <arg name="config" default="$(find indooruav_simulate)/config/metro_sim2_core.yaml"/>
   <arg name="forward_obstacle_pause_config" default=""/>
+  <arg name="forward_detour_enabled" default="true"/>
+  <arg name="detour_scan_ascent" default="false"/>
+  <arg name="detour_active" value="$(eval arg('forward_detour_enabled') and arg('forward_obstacle_pause_config') != '')"/>
+  <arg name="scan_ascent_active" value="$(eval arg('detour_active') and arg('detour_scan_ascent'))"/>
 
   <!-- Gazebo, MAVROS, lidar_transfer, and localization are started separately. -->
   <include file="$(find indooruav_simulate)/launch/metro_sim2_waypoint_tracking.launch">
     <arg name="waypoints" value="$(arg waypoints)"/>
+    <arg name="forward_detour_enabled" value="$(arg detour_active)"/>
+    <arg name="detour_scan_ascent" value="$(arg scan_ascent_active)"/>
     <arg name="xy_speed" value="$(arg xy_speed)"/>
     <arg name="z_speed" value="$(arg z_speed)"/>
     <arg name="start_x" value="$(arg start_x)"/>
@@ -47,9 +53,14 @@
       <remap from="/tf" to="/metro_sim2/avoidance/tf"/>
       <include file="$(find indooruav_avoidance)/launch/forward_obstacle_pause.launch">
         <arg name="config" value="$(arg forward_obstacle_pause_config)"/>
+        <arg name="detour_enabled" value="$(arg detour_active)"/>
         <arg name="required" value="false"/>
       </include>
     </group>
+    <rosparam if="$(arg scan_ascent_active)" command="load" ns="/forward_detour"
+              file="$(find indooruav_simulate)/config/metro_sim2_ascent_detour.yaml"/>
+    <param if="$(arg scan_ascent_active)" name="/indooruav_waypoint/waypoint_tracker/ascend_mavros_odometry_topic"
+           value="/solo_0/mavros/local_position/odom"/>
   </group>
 
   <node name="metro_sim2_core_bridge" pkg="indooruav_simulate" type="metro_sim2_core_bridge.py"

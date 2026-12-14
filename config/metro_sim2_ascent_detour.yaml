@@ -1,0 +1,12 @@
+# Gazebo/PX4 爬升绕行。通过 metro_sim2_core.launch 仅加载到 /forward_detour。
+max_range_m: 20.0
+resolution_m: 0.10
+max_cells: 200000
+processing_budget_s: 0.20
+detour_integration_roi: true
+
+# 仿真竖直刹停标定。0.35 m/s 组发零速后最大上升 0.0577 m，
+# 使用 0.10 m 制动预算。Tracker 的爬升指令上限仍为 0.30 m/s。
+ascent_braking_speed_bound_mps: 0.35
+detour_ascent_braking_distance_m: 0.10
+ascent_bottom_margin_m: 0.05

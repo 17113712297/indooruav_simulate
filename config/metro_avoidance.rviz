@@ -54,6 +54,42 @@ Visualization Manager:
       Value: true
       Marker Topic: /indooruav/avoidance/forward_pause/inflated_body
       Queue Size: 2
+    - Class: rviz/PointCloud2
+      Name: 绕行·实时障碍点
+      Enabled: true
+      Value: true
+      Topic: /indooruav/avoidance/forward_detour/obstacle_points
+      Color Transformer: FlatColor
+      Color: 255; 40; 40
+      Alpha: 1
+      Style: Spheres
+      Size (m): 0.08
+      Decay Time: 0
+      Queue Size: 2
+    - Class: rviz/PointCloud2
+      Name: 绕行·记忆障碍点
+      Enabled: true
+      Value: true
+      Topic: /indooruav/avoidance/forward_detour/remembered_obstacles
+      Color Transformer: FlatColor
+      Color: 255; 200; 0
+      Alpha: 1
+      Style: Spheres
+      Size (m): 0.09
+      Decay Time: 0
+      Queue Size: 2
+    - Class: rviz/Marker
+      Name: 绕行·航线走廊
+      Enabled: true
+      Value: true
+      Marker Topic: /indooruav/avoidance/forward_detour/route_corridor
+      Queue Size: 2
+    - Class: rviz/Marker
+      Name: 绕行·膨胀体
+      Enabled: true
+      Value: true
+      Marker Topic: /indooruav/avoidance/forward_detour/inflated_body
+      Queue Size: 2
   Enabled: true
   Global Options:
     Background Color: 36; 40; 45

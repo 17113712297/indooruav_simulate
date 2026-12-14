@@ -12,9 +12,16 @@
   <arg name="cruise_complete_service" default="/indooruav_controller/controller_simulate/hover"/>
   <arg name="return_complete_service" default="/indooruav_controller/controller_simulate/hover"/>
   <arg name="config_file" default="$(find indooruav_waypoint)/config/config.yaml"/>
+  <!-- 绕行总开关。避障节点由 metro_sim2_core.launch 负责启动，这里只传开关。 -->
+  <arg name="forward_detour_enabled" default="false"/>
+  <arg name="detour_scan_ascent" default="false"/>
   <include file="$(find indooruav_waypoint)/launch/bringup_waypoint_tracker.launch">
     <arg name="config_file" value="$(arg config_file)"/>
+    <arg name="detour_scan_ascent" value="$(arg detour_scan_ascent)"/>
   </include>
+  <!-- Core starts the detector separately from the common Tracker launch. -->
+  <param name="/indooruav_waypoint/waypoint_tracker/forward_detour_enabled"
+         value="$(arg forward_detour_enabled)" type="bool"/>
   <param name="/indooruav_waypoint/waypoint_tracker/topics/current_odometry" value="/Odometry_global"/>
   <param name="/indooruav_waypoint/waypoint_tracker/topics/velocity_command" value="/indooruav_controller/waypoint_tracker/cmd_vel"/>
   <param name="/indooruav_waypoint/waypoint_tracker/waypoints_file_path" value="$(arg waypoints)" type="str"/>

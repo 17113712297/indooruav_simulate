@@ -779,6 +779,24 @@ class Simulator:
                             PYTHONUNBUFFERED="1")
         return self.env
 
+    def require_current_build(self, targets):
+        build = self.workspace / "build"
+        rebuild = f"cd {self.workspace} && catkin_make"
+        for package, target, artifact in targets:
+            binary = self.workspace / "devel/lib" / artifact
+            if not binary.is_file():
+                raise RuntimeError(f"工作区缺少 {binary}。请运行 {rebuild}")
+            rules = Path(package) / "CMakeFiles" / f"{target}.dir/build.make"
+            if not (build / rules).is_file():
+                self.log(f"未找到 {target} 的 catkin_make 依赖规则，请确认该节点已重编")
+                continue
+            result = subprocess.run(["make", "-q", "-f", str(rules), str(binary)],
+                                    cwd=build, capture_output=True, text=True, timeout=10)
+            if result.returncode == 1:
+                raise RuntimeError(f"{target} 需要重编，请运行 {rebuild}")
+            if result.returncode:
+                raise RuntimeError(f"无法核对 {target} 的构建依赖，请运行 {rebuild} · {result.stderr.strip()}")
+
     def spawn(self, key, command):
         env = {**os.environ, "PYTHONUNBUFFERED": "1"} if key == "master" else self.environment()
         env = {**env, "INDOORUAV_SIM_OWNER": f"{self.process_owner}:{key}"}
@@ -933,6 +951,24 @@ class Simulator:
         else:
             command = self.control_command(key, graph, map_name, route_name, xy, z, yaw=yaw,
                                            avoidance_settings=avoidance_settings)
+        if key in ("core", "tracker"):
+            targets = [
+                ("indooruav_controller", "controller_simulate_node", "indooruav_controller/controller_simulate_node"),
+                ("indooruav_waypoint", "indooruav_cruise_route", "libindooruav_cruise_route.so"),
+                ("indooruav_waypoint", "waypoint_tracker_node", "indooruav_waypoint/waypoint_tracker_node"),
+            ]
+            if key == "core":
+                targets += [
+                    ("indooruav_core", "indooruav_core", "libindooruav_core.so"),
+                    ("indooruav_core", "indooruav_core_node", "indooruav_core/indooruav_core_node"),
+                ]
+                if any(arg.startswith("forward_obstacle_pause_config:=") for arg in command):
+                    targets += [
+                        ("indooruav_avoidance", "indooruav_spatial", "libindooruav_spatial.so"),
+                        ("indooruav_avoidance", "spatial_observation_node",
+                         "indooruav_avoidance/spatial_observation_node"),
+                    ]
+            self.require_current_build(targets)
         if key == "core":
             with self.samples_lock:
                 for sample in ("core", "core_stage", "tracker", "forward_pause", "obstacle_pause", "paused_direction"):
@@ -1010,15 +1046,17 @@ class Simulator:
         if key == "core":
             shared, _ = self.load_avoidance()
             config = simulation_settings(self.avoidance_template, {**shared, **(avoidance_settings or {})})
-            avoidance_modes = config[MODE_KEY].values()
-            if "hover_only" in avoidance_modes:
+            modes = config[MODE_KEY]
+            detour = "stage_avoidance" in modes.values()
+            scan_ascent = modes["climb"] == "stage_avoidance"
+            command += [f"forward_detour_enabled:={str(detour).lower()}",
+                        f"detour_scan_ascent:={str(scan_ascent).lower()}"]
+            if any(mode != "off" for mode in modes.values()):
                 validate_staged_route(source)
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="forward-pause-",
                                                  suffix=".yaml", dir=self.output, delete=False) as settings:
                     yaml.safe_dump(config, settings, sort_keys=False)
                 command.append(f"forward_obstacle_pause_config:={settings.name}")
-            if "stage_avoidance" in avoidance_modes:
-                self.log("选择了避障绕行：该阶段当前按关避障执行")
         self.control_paths[key] = pcd.name, route.name, horizontal, vertical
         self.control_route_hashes[key] = hashlib.sha256(route.read_bytes()).digest()
         return command + [f"waypoints:={route}", f"xy_speed:={horizontal}", f"z_speed:={vertical}",
