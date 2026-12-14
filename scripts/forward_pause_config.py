@@ -11,6 +11,7 @@ import yaml
 STAGES = ("climb", "roof_cruise", "descend")
 MODES = ("off", "hover_only", "stage_avoidance")
 MODE_KEY = "forward_pause_modes"
+DETOUR_RAY_BUDGET_KEY = "detour_ray_traverse_budget"
 VISUALIZATION_KEY = "forward_pause_visualization"
 VISUALIZATION_FIELDS = ("live_points", "remembered_points", "route_corridor", "inflated_body")
 FIELDS = (
@@ -64,6 +65,11 @@ def load_shared_settings(path):
     if not isinstance(document, dict):
         raise ValueError(f"避障配置 {path} 需要 YAML 映射")
     settings = validate_settings(document)
+    if DETOUR_RAY_BUDGET_KEY in document:
+        budget = document[DETOUR_RAY_BUDGET_KEY]
+        if type(budget) is not int or not 0 <= budget <= 2147483647:
+            raise ValueError("绕行净空射线上限应为 ROS 整数范围内的非负整数")
+        settings[DETOUR_RAY_BUDGET_KEY] = budget
     settings[VISUALIZATION_KEY] = visualization_settings(document)
     return settings, snapshot
 
@@ -72,6 +78,8 @@ def simulation_settings(template, settings):
     config = yaml.safe_load(template.read_text(encoding="utf-8"))
     values = validate_settings(settings)
     config.update(values)
+    if DETOUR_RAY_BUDGET_KEY in settings:
+        config[DETOUR_RAY_BUDGET_KEY] = settings[DETOUR_RAY_BUDGET_KEY]
     config[VISUALIZATION_KEY] = visualization_settings(settings)
     stop = max(config["risk_action_distance_m"],
                config["risk_speed_bound_mps"] * config["risk_latency_s"] + config["risk_braking_distance_m"])

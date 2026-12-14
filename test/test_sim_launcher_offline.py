@@ -569,6 +569,11 @@ class LauncherTests(unittest.TestCase):
             points[3].update(transition="end")
             points[4]["stop"] = True
             route.write_text(yaml.safe_dump({"waypoints": points}), encoding="utf-8")
+            from forward_pause_config import load_shared_settings
+
+            shared_path = self.sim.output / "shared_avoidance.yaml"
+            shared_path.write_text("detour_ray_traverse_budget: 2400\n", encoding="utf-8")
+            self.sim.load_avoidance.return_value = load_shared_settings(shared_path)
             for modes, detour, ascent in (
                 (("hover_only", "off", "hover_only"), "false", "false"),
                 (("off", "stage_avoidance", "off"), "true", "false"),
@@ -581,8 +586,16 @@ class LauncherTests(unittest.TestCase):
                     self.assertIn(f"detour_scan_ascent:={ascent}", launch)
                     config = next(arg.split(":=", 1)[1] for arg in launch
                                   if arg.startswith("forward_obstacle_pause_config:="))
-                    self.assertEqual(yaml.safe_load(Path(config).read_text())["forward_pause_modes"],
+                    settings = yaml.safe_load(Path(config).read_text())
+                    self.assertEqual(settings["forward_pause_modes"],
                                      dict(zip(("climb", "roof_cruise", "descend"), modes)))
+                    self.assertEqual(settings["detour_ray_traverse_budget"], 2400)
+            shared_path.write_text("detour_ray_traverse_budget: 0\n", encoding="utf-8")
+            self.sim.load_avoidance.return_value = load_shared_settings(shared_path)
+            launch = command(("stage_avoidance", "off", "off"))
+            config = next(arg.split(":=", 1)[1] for arg in launch
+                          if arg.startswith("forward_obstacle_pause_config:="))
+            self.assertEqual(yaml.safe_load(Path(config).read_text())["detour_ray_traverse_budget"], 0)
 
     def test_current_build_detects_source_changes(self):
         with tempfile.TemporaryDirectory() as directory:
