@@ -18,20 +18,6 @@ single_scan_cloud_confirmed: true
 route_extrinsics_confirmed: true
 
 # Simulation stopping budget. Maximum launcher speed is 1.0 m/s XY and 0.5 m/s Z.
-risk_horizon_m: 5.0
-risk_action_distance_m: 2.0
 risk_latency_s: 0.5
 risk_speed_bound_mps: 1.12
 risk_braking_distance_m: 1.9
-
-# Gazebo can take more wall time than simulated time between fresh scan/TF pairs.
-# The adapter still rejects new inputs older than its original 0.5 s ROS-time limit.
-max_source_age_s: 1.2
-heartbeat_timeout_s: 1.0
-# Allow a complete 24000-return scan and obstacle-memory update under SITL load.
-processing_budget_s: 0.65
-
-forward_pause_modes:
-  climb: "off"
-  roof_cruise: "off"
-  descend: "off"

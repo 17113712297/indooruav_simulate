@@ -64,28 +64,25 @@ def load_shared_settings(path):
         raise ValueError(f"无法读取避障 YAML {path} · {error}") from None
     if not isinstance(document, dict):
         raise ValueError(f"避障配置 {path} 需要 YAML 映射")
-    settings = validate_settings(document)
+    settings = {**document, **validate_settings(document)}
     if DETOUR_RAY_BUDGET_KEY in document:
         budget = document[DETOUR_RAY_BUDGET_KEY]
         if type(budget) is not int or not 0 <= budget <= 2147483647:
             raise ValueError("绕行净空射线上限应为 ROS 整数范围内的非负整数")
-        settings[DETOUR_RAY_BUDGET_KEY] = budget
     settings[VISUALIZATION_KEY] = visualization_settings(document)
     return settings, snapshot
 
 
 def simulation_settings(template, settings):
-    config = yaml.safe_load(template.read_text(encoding="utf-8"))
-    values = validate_settings(settings)
-    config.update(values)
-    if DETOUR_RAY_BUDGET_KEY in settings:
-        config[DETOUR_RAY_BUDGET_KEY] = settings[DETOUR_RAY_BUDGET_KEY]
+    gazebo_settings = yaml.safe_load(template.read_text(encoding="utf-8"))
+    config = {**settings, **gazebo_settings, **validate_settings(settings)}
     config[VISUALIZATION_KEY] = visualization_settings(settings)
-    stop = max(config["risk_action_distance_m"],
+    stop = max(config.get("risk_action_distance_m", 2.0),
                config["risk_speed_bound_mps"] * config["risk_latency_s"] + config["risk_braking_distance_m"])
     stop += config["forward_pause_forward_margin_m"]
-    if stop > config["risk_horizon_m"]:
-        raise ValueError(f"前向余量过大，仿真停车走廊 {stop:g} m 超过 {config['risk_horizon_m']:g} m 上限")
+    horizon = config.get("risk_horizon_m", 5.0)
+    if stop > horizon:
+        raise ValueError(f"前向余量过大，仿真停车走廊 {stop:g} m 超过 {horizon:g} m 上限")
     distance = config["forward_pause_observation_distance_m"]
     max_range = config.get("max_range_m", 20.0)
     if distance and not stop <= distance <= max_range:

@@ -550,10 +550,17 @@ class LauncherTests(unittest.TestCase):
             self.sim.require_localized = Mock()
             graph = RosGraph(velocity_frame="LOCAL_NED")
 
-            def command(modes):
-                return self.sim.control_command("core", graph, "map.pcd", route.name, "0.35", "0.20",
-                                                avoidance_settings={"forward_pause_modes": dict(zip(
-                                                    ("climb", "roof_cruise", "descend"), modes))})
+            from forward_pause_config import load_shared_settings
+
+            shared_path = self.sim.output / "shared_avoidance.yaml"
+            self.sim.load_avoidance.side_effect = lambda: load_shared_settings(shared_path)
+
+            def command(modes, **overrides):
+                shared_path.write_text(yaml.safe_dump({
+                    "forward_pause_modes": dict(zip(("climb", "roof_cruise", "descend"), modes)),
+                    **overrides,
+                }), encoding="utf-8")
+                return self.sim.control_command("core", graph, "map.pcd", route.name, "0.35", "0.20")
 
             all_off = command(("off", "off", "off"))
             self.assertIn("forward_detour_enabled:=false", all_off)
@@ -569,11 +576,15 @@ class LauncherTests(unittest.TestCase):
             points[3].update(transition="end")
             points[4]["stop"] = True
             route.write_text(yaml.safe_dump({"waypoints": points}), encoding="utf-8")
-            from forward_pause_config import load_shared_settings
-
-            shared_path = self.sim.output / "shared_avoidance.yaml"
-            shared_path.write_text("detour_ray_traverse_budget: 2400\n", encoding="utf-8")
-            self.sim.load_avoidance.return_value = load_shared_settings(shared_path)
+            shared_policy = {
+                "detour_scan_ascent": True,
+                "detour_integration_roi": True,
+                "sim_detour_choose_ascent_departure": True,
+                "detour_ray_traverse_budget": 2400,
+                "processing_budget_s": 0.17,
+                "resolution_m": 0.12,
+                "detour_keep_observed_clearance": True,
+            }
             for modes, detour, ascent in (
                 (("hover_only", "off", "hover_only"), "false", "false"),
                 (("off", "stage_avoidance", "off"), "true", "false"),
@@ -581,7 +592,7 @@ class LauncherTests(unittest.TestCase):
                 (("stage_avoidance", "hover_only", "off"), "true", "true"),
             ):
                 with self.subTest(modes=modes):
-                    launch = command(modes)
+                    launch = command(modes, **shared_policy)
                     self.assertIn(f"forward_detour_enabled:={detour}", launch)
                     self.assertIn(f"detour_scan_ascent:={ascent}", launch)
                     config = next(arg.split(":=", 1)[1] for arg in launch
@@ -590,9 +601,14 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(settings["forward_pause_modes"],
                                      dict(zip(("climb", "roof_cruise", "descend"), modes)))
                     self.assertEqual(settings["detour_ray_traverse_budget"], 2400)
-            shared_path.write_text("detour_ray_traverse_budget: 0\n", encoding="utf-8")
-            self.sim.load_avoidance.return_value = load_shared_settings(shared_path)
-            launch = command(("stage_avoidance", "off", "off"))
+                    self.assertEqual(settings["processing_budget_s"], 0.17)
+                    self.assertEqual(settings["resolution_m"], 0.12)
+                    self.assertIs(settings["detour_keep_observed_clearance"], True)
+                    self.assertIs(settings["detour_integration_roi"], True)
+                    self.assertIs(settings["sim_detour_choose_ascent_departure"], True)
+            launch = command(("stage_avoidance", "off", "off"),
+                             detour_scan_ascent=False, detour_ray_traverse_budget=0)
+            self.assertIn("detour_scan_ascent:=false", launch)
             config = next(arg.split(":=", 1)[1] for arg in launch
                           if arg.startswith("forward_obstacle_pause_config:="))
             self.assertEqual(yaml.safe_load(Path(config).read_text())["detour_ray_traverse_budget"], 0)
@@ -921,7 +937,8 @@ class SharedAvoidanceConfigTests(unittest.TestCase):
               "forward_pause_modes:\n  climb: \"off\"  # 爬升\n  roof_cruise: hover_only\n  descend: \"off\"\n"
               "forward_pause_forward_margin_m: 0.0\nforward_pause_side_margin_m: 0.33  # 保留注释\n"
               "forward_pause_observation_distance_m: 7.0\nforward_pause_memory_confirm_scans: 3\n"
-              "sensor_frame: real_lidar\nrisk_latency_s: -1.0\n")
+              "sensor_frame: real_lidar\nrisk_latency_s: -1.0\n"
+              "max_source_age_s: 0.9\nmax_range_m: 12.0\nmax_cells: 123456\nheartbeat_timeout_s: 0.81\n")
 
     def test_merge_uses_shared_modes_and_memory_with_gazebo_calibration(self):
         from forward_pause_config import load_shared_settings, simulation_settings
@@ -936,7 +953,10 @@ class SharedAvoidanceConfigTests(unittest.TestCase):
             self.assertEqual(result["forward_pause_memory_confirm_scans"], 3)
             self.assertEqual(result["sensor_frame"], "livox")
             self.assertEqual(result["risk_latency_s"], 0.5)
-            self.assertEqual(result["max_source_age_s"], 1.2)
+            self.assertEqual(result["max_source_age_s"], 0.9)
+            self.assertEqual(result["max_range_m"], 12.0)
+            self.assertEqual(result["max_cells"], 123456)
+            self.assertEqual(result["heartbeat_timeout_s"], 0.81)
 
     def test_visualization_flags_are_copied_from_shared_config(self):
         from forward_pause_config import load_shared_settings, simulation_settings

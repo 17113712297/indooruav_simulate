@@ -255,7 +255,7 @@ class Launcher:
                     self.field(settings, title, self.avoidance_fields[key], index // 2, (index % 2) * 2, width=7)
                 self.button(group, "重新读取", self.reload_avoidance, 6, 0, columnspan=2)
                 self.button(group, "保存到避障配置", self.save_avoidance, 6, 2, columnspan=2)
-                ttk.Label(group, text="当前输入用于下一次仿真。保存会更新实机共用的分阶段模式和余量。",
+                ttk.Label(group, text="启动时读取共用避障配置。模式和余量修改后需保存，对后续实机和仿真任务生效。",
                           wraplength=430).grid(row=7, column=0, columnspan=4, sticky="w", padx=4, pady=(3, 0))
         ttk.Label(page, textvariable=self.flight_status, wraplength=450).pack(anchor="w", pady=7)
         ttk.Label(page, text="Core 执行模拟媒体动作，并在末停留点降落。", wraplength=450).pack(anchor="w")
@@ -333,11 +333,6 @@ class Launcher:
                        interval=self.interval.get())
         if key == "recorder":
             options["route_name"] = self.new_route.get()
-        if key == "core":
-            if self.avoidance_snapshot is None:
-                self.command_status.set("请先读取避障配置")
-                return
-            options["avoidance_settings"] = self.avoidance_values()
         self.submit(f"启动 {LABELS[key]}", lambda: self.sim.start(key, **options))
 
     def avoidance_values(self):

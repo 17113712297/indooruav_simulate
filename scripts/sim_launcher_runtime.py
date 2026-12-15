@@ -887,12 +887,12 @@ class Simulator:
         return load_shared_settings(self.avoidance_path)
 
     def save_avoidance(self, settings, snapshot):
-        simulation_settings(self.avoidance_template, settings)
+        simulation_settings(self.avoidance_template, {**yaml.safe_load(snapshot), **settings})
         save_shared_settings(self.avoidance_path, settings, snapshot)
         return self.load_avoidance()
 
     def start(self, key, *, map_name="", route_name="", xy="0.35", z="0.20", yaw=DEFAULT_YAW_SPEED_DPS,
-              interval="3", avoidance_settings=None):
+              interval="3"):
         if key == "master":
             self.ensure_master()
             return
@@ -949,8 +949,7 @@ class Simulator:
             self.recorder_dirty = False
             self.recorder_auto = False
         else:
-            command = self.control_command(key, graph, map_name, route_name, xy, z, yaw=yaw,
-                                           avoidance_settings=avoidance_settings)
+            command = self.control_command(key, graph, map_name, route_name, xy, z, yaw=yaw)
         if key in ("core", "tracker"):
             targets = [
                 ("indooruav_controller", "controller_simulate_node", "indooruav_controller/controller_simulate_node"),
@@ -1007,8 +1006,7 @@ class Simulator:
             self.terminate(key)
             raise RuntimeError("航点录制服务未就绪")
 
-    def control_command(self, key, graph, map_name, route_name, xy, z, *, yaw=DEFAULT_YAW_SPEED_DPS,
-                        avoidance_settings=None):
+    def control_command(self, key, graph, map_name, route_name, xy, z, *, yaw=DEFAULT_YAW_SPEED_DPS):
         if self.flight_conflicts(graph, None):
             raise RuntimeError("手动、独立跟踪与 Core 共用控制器。先关闭已有控制入口")
         if not self.grounded() or self.pose("px4_pose") is None:
@@ -1045,10 +1043,13 @@ class Simulator:
         command = ["roslaunch", "indooruav_simulate", launch_file]
         if key == "core":
             shared, _ = self.load_avoidance()
-            config = simulation_settings(self.avoidance_template, {**shared, **(avoidance_settings or {})})
+            config = simulation_settings(self.avoidance_template, shared)
             modes = config[MODE_KEY]
             detour = "stage_avoidance" in modes.values()
-            scan_ascent = modes["climb"] == "stage_avoidance"
+            continuous_ascent = config.get("detour_scan_ascent", False)
+            if not isinstance(continuous_ascent, bool):
+                raise ValueError("detour_scan_ascent 应为 true 或 false")
+            scan_ascent = modes["climb"] == "stage_avoidance" and continuous_ascent
             command += [f"forward_detour_enabled:={str(detour).lower()}",
                         f"detour_scan_ascent:={str(scan_ascent).lower()}"]
             if any(mode != "off" for mode in modes.values()):
